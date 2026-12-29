@@ -1,4 +1,4 @@
-# Music ESP32-S3 — CBI Music Player N16R8
+# Music ESP32-S3 — Music Player N16R8
 
 Ghi chú firmware/thiết kế (v1.3.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Firmware được chia thành
