@@ -1,11 +1,11 @@
-# CBI ESP32-S3 Music Player
+# Music ESP32-S3 — CBI Music Player N16R8
 
-Firmware/design notes (v1.1.0) for the ESP32-S3 N16R8 player with 1.9-inch ST7789,
-PCM5102A, microSD and five physical buttons. The firmware is organized into
-four Home apps: **Music** (SD library), **Radio** (on-device quick presets),
-**YTMusic** (on-device online search and stream playback), and **Settings**
-(Wi-Fi, display, lyrics, sound, storage, about), plus a local browser control
-page.
+Ghi chú firmware/thiết kế (v1.1.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Firmware được chia thành
+bốn ứng dụng trên Home: **Music** (thư viện thẻ SD), **Radio** (các kênh nghe
+nhanh trên thiết bị), **YTMusic** (tìm kiếm trực tuyến và phát stream ngay trên
+thiết bị), và **Settings** (Wi-Fi, màn hình, lời bài hát, âm thanh, lưu trữ,
+thông tin thiết bị), cùng một trang điều khiển bằng trình duyệt ngay trên thiết bị.
 
 ## YTMusicServer đi kèm
 
@@ -14,374 +14,366 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
-## GPIO map
+## Sơ đồ GPIO
 
-| Function | GPIO | Notes |
+| Chức năng | GPIO | Ghi chú |
 | --- | ---: | --- |
-| TFT SCK / MOSI | 12 / 11 | FSPI / SPI2_HOST, DMA enabled |
-| TFT CS / DC / RESET / BLK | 10 / 9 / 8 / 21 | BLK PWM requires a compatible TFT backlight input/driver |
-| SD SCK / MOSI / MISO / CS | 17 / 18 / 16 / 15 | HSPI / SPI3_HOST, separate from TFT |
-| PCM5102A BCLK / LRCK / DIN | 4 / 5 / 6 | I2S; DAC SCK is tied to GND |
-| TPA6132A2 CTRL / DET | 47 / 48 | Optional; exact carrier must expose these pins |
-| Up / Down / Left / Right / Select | 38 / 39 / 40 / 41 / 42 | Switch to GND, `INPUT_PULLUP` |
-| Battery ADC1 | 1 | Through 100k/100k divider from LiPo |
-| USB D− / D+ | 19 / 20 | Native USB CDC serial/logging (GPIO19/20) |
-| UART0 TX / RX | 43 / 44 | Reserve for recovery/debug |
+| TFT SCK / MOSI | 12 / 11 | FSPI / SPI2_HOST, bật DMA |
+| TFT CS / DC / RESET / BLK | 10 / 9 / 8 / 21 | PWM cho BLK cần chân điều khiển đèn nền TFT tương thích |
+| SD SCK / MOSI / MISO / CS | 17 / 18 / 16 / 15 | HSPI / SPI3_HOST, tách biệt với TFT |
+| PCM5102A BCLK / LRCK / DIN | 4 / 5 / 6 | I2S; chân SCK của DAC nối GND |
+| TPA6132A2 CTRL / DET | 47 / 48 | Tùy chọn; bo mạch thực tế phải đưa ra được các chân này |
+| Lên / Xuống / Trái / Phải / Chọn | 38 / 39 / 40 / 41 / 42 | Nối công tắc xuống GND, dùng `INPUT_PULLUP` |
+| Đo pin ADC1 | 1 | Qua cầu phân áp 100k/100k từ pin LiPo |
+| USB D− / D+ | 19 / 20 | USB CDC gốc cho Serial/log (GPIO19/20) |
+| UART0 TX / RX | 43 / 44 | Dự phòng để phục hồi/gỡ lỗi |
 
-This pin map assumes GPIO38/48 are free on the exact N16R8 carrier. Some
-DevKitC variants use them for onboard RGB, and GPIO39–42 may be occupied by
-external JTAG. Check the board schematic and pin labels before soldering.
-Avoid GPIO0, 3, 45 and 46 for fixed button pulls/loads because they are
-strapping pins. Do not connect to the module's octal flash/PSRAM signals
-(GPIO26–37, exact assignments depend on the module). GPIO19/20 are USB; the
-build enables `ARDUINO_USB_MODE=1` and `ARDUINO_USB_CDC_ON_BOOT=1` so `Serial`
-logs go out over native USB on a bare N16R8 module. Keep UART0 free for
-recovery if native USB is busy.
+Sơ đồ chân này giả định GPIO38/48 còn trống trên đúng loại bo mạch N16R8 đang
+dùng. Một số phiên bản DevKitC dùng các chân này cho LED RGB onboard, còn
+GPIO39–42 có thể bị chiếm bởi JTAG ngoài. Kiểm tra schematic và nhãn chân trên
+bo mạch trước khi hàn. Tránh dùng GPIO0, 3, 45 và 46 cho các nút bấm/điện trở kéo
+cố định vì đây là các chân strapping. Không nối vào các chân flash octal/PSRAM
+của module (GPIO26–37, vị trí chính xác tùy theo module). GPIO19/20 là USB; cấu
+hình build bật `ARDUINO_USB_MODE=1` và `ARDUINO_USB_CDC_ON_BOOT=1` để log
+`Serial` đi qua USB gốc trên module N16R8 trần. Giữ UART0 trống để phục hồi nếu
+USB gốc đang bận.
 
-The configured panel is portrait 170×320, rotation 0, ST7789, with 35-pixel
-column offsets. Panel vendors vary; verify the visible area, rotation/offset
-direction, and whether the BLK pin accepts a PWM logic signal before final
-assembly. GPIO21 is PWM for BL only when the TFT exposes a suitable logic-level
-backlight input. Do not drive an LED directly from the GPIO. If backlight is
-tied high on the board, brightness needs a driver/trace change.
+Màn hình được cấu hình dọc 170×320, xoay 0, ST7789, với offset cột 35 pixel.
+Màn hình từ các nhà cung cấp khác nhau có thể khác nhau; cần kiểm tra vùng hiển
+thị, hướng xoay/offset và liệu chân BLK có nhận tín hiệu PWM logic hay không
+trước khi lắp hoàn chỉnh. GPIO21 chỉ xuất PWM cho BL khi TFT có đầu vào điều
+khiển đèn nền mức logic phù hợp. Không điều khiển trực tiếp một LED từ GPIO.
+Nếu đèn nền trên bo mạch đã nối cố định lên cao, muốn chỉnh độ sáng cần thay
+driver/đường mạch.
 
-Battery measurement requires a 100k/100k divider from battery positive to
-GPIO1, with common ground; never connect LiPo voltage directly to GPIO. Add a
-100 nF capacitor from GPIO1 to GND to filter switching noise on the divider.
-The percentage is a rough voltage estimate, not a fuel-gauge reading. Use a
-LiPo charger/protection circuit (with a protected cell and charging path) for
-portable operation.
+Đo pin yêu cầu cầu phân áp 100k/100k từ cực dương pin tới GPIO1, có chung GND;
+tuyệt đối không nối trực tiếp điện áp LiPo vào GPIO. Thêm tụ 100 nF từ GPIO1
+xuống GND để lọc nhiễu chuyển mạch trên mạch phân áp. Phần trăm pin chỉ là ước
+lượng thô theo điện áp, không phải đo bằng chip quản lý năng lượng. Dùng mạch
+sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt động di động.
 
-## Audio and storage wiring
+## Đấu dây âm thanh và lưu trữ
 
-- ESP32 GPIO4/5/6 connect to PCM5102A BCLK/LRCK/DIN. For the GY-PCM5102 purple
-  board, feed VIN with 5 V, never 5 V into A3V3. Ground the DAC SCK pin for
-  three-wire I2S PLL operation; do not leave it floating.
-- Take analog LOUT–AGND–ROUT (or L–G–R) into the TPA6132A2 single-ended input
-  arrangement. Confirm the exact breakout schematic and LP/LN/RP/RN labels:
-  the TI single-ended arrangement grounds the `+` inputs and feeds signals to
-  the corresponding `−` inputs. Do not infer polarity from ambiguous silkscreen.
-- PCM5102A output can reach 2.1 Vrms. Start with low TPA gain and cap software
-  volume to avoid clipping and unsafe headphone level. The firmware caps
-  software volume at level 14 of 21 and persists it in Preferences. Put the
-  amplifier maker's bypass capacitors close to its supply; 100–470 µF plus
-  100 nF near the amp is a useful bulk/ceramic pair. If using two headphone
-  jacks, add 4.7–10 Ω in series with each L/R branch and verify load/thermal
-  limits.
-- Optional TPA CTRL (GPIO47) is driven low during boot and high after startup,
-  muting the amplifier during boot. DET (GPIO48, `INPUT_PULLUP`) is read once
-  per second and assumed active-low (plugged = LOW); it is only shown on the
-  About screen and does not automatically mute audio. Verify the actual
-  breakout polarity before relying on it.
-- Do not connect PCM5102A outputs directly to headphones.
-- A bare microSD socket needs 3.3 V and 3.3 V logic. A module with regulator
-  and level shifters may accept 5 V; follow its schematic and verify the
-  module's supply before connecting. Format cards FAT32. The firmware mounts
-  SD at a conservative 10 MHz with `SD.begin(Pins::sdCs, sdSpi, 10000000, "/sd", 10)`
-  (`max_files = 10`, enough for recursive folder scans); after confirming short
-  wiring and a stable card, the frequency can be raised carefully. UTF-8 long
-  filenames and full uppercase/lowercase Vietnamese glyph coverage of
-  `u8g2_font_unifont_t_vietnamese1` should be verified on the actual hardware.
+- ESP32 GPIO4/5/6 nối tới PCM5102A BCLK/LRCK/DIN. Với bo GY-PCM5102 màu tím,
+  cấp VIN 5 V, tuyệt đối không đưa 5 V vào A3V3. Nối chân SCK của DAC xuống GND
+  để chạy I2S 3 dây với PLL; không để chân này nổi.
+- Đưa tín hiệu analog LOUT–AGND–ROUT (hoặc L–G–R) vào đầu vào single-ended của
+  TPA6132A2. Kiểm tra đúng schematic của bo breakout và nhãn LP/LN/RP/RN: cấu
+  hình single-ended của TI nối các đầu vào `+` xuống đất và đưa tín hiệu vào các
+  đầu vào `−` tương ứng. Không tự suy đoán cực tính từ nhãn in mờ trên bo.
+- Ngõ ra PCM5102A có thể đạt 2.1 Vrms. Bắt đầu với gain TPA thấp và giới hạn
+  âm lượng phần mềm để tránh méo tiếng và mức tai nghe không an toàn. Firmware
+  giới hạn âm lượng phần mềm ở mức 14/21 và lưu trong Preferences. Đặt các tụ
+  bypass của nhà sản xuất amplifier gần nguồn cấp; cặp 100–470 µF và 100 nF gần
+  amplifier là lựa chọn bulk/ceramic hữu ích. Nếu dùng hai giắc tai nghe, thêm
+  điện trở 4.7–10 Ω nối tiếp trên mỗi nhánh L/R và kiểm tra giới hạn tải/nhiệt.
+- TPA CTRL tùy chọn (GPIO47) được kéo xuống thấp khi khởi động và lên cao sau
+  khi khởi động xong, giúp tắt tiếng amplifier trong lúc boot. DET (GPIO48,
+  `INPUT_PULLUP`) được đọc mỗi giây một lần và giả định tích cực mức thấp (cắm
+  = LOW); chỉ hiển thị ở màn hình About và không tự động tắt tiếng. Kiểm tra
+  đúng cực tính của bo breakout trước khi dựa vào nó.
+- Không nối trực tiếp ngõ ra PCM5102A vào tai nghe.
+- Ổ microSD trần cần 3.3 V và logic 3.3 V. Module có regulator và mạch chuyển
+  mức có thể nhận 5 V; hãy theo schematic của module và kiểm tra nguồn cấp trước
+  khi nối. Định dạng thẻ FAT32. Firmware gắn SD ở tần số thấp an toàn 10 MHz bằng
+  `SD.begin(Pins::sdCs, sdSpi, 10000000, "/sd", 10)`
+  (`max_files = 10`, đủ cho quét thư mục đệ quy); sau khi xác nhận dây ngắn và
+  thẻ ổn định, có thể tăng tần số cẩn thận. Cần kiểm tra trên phần cứng thực tế
+  tên tệp dài UTF-8 và độ phủ đầy đủ chữ hoa/thường tiếng Việt của font
+  `u8g2_font_unifont_t_vietnamese1`.
 
-## Firmware behavior
+## Hành vi firmware
 
-- TFT DMA uses FSPI/SPI2_HOST; SD uses HSPI/SPI3_HOST. Input scanning runs in a
-  small FreeRTOS task and posts button events to the main/UI loop. The SELECT
-  button emits a short press on release, and emits a long-press event after
-  850 ms, so holding SELECT never triggers play/pause/play before navigating.
-  UI redraws are dirty-driven at about 30 FPS; I2S uses DMA.
-- **Home** has Music, Radio, YTMusic and Settings. **Music** always opens the SD library
-  (even when a track is already playing; it highlights the active local track)
-  and scans recursively up to 3 folder levels, supporting `.mp3`, `.wav`,
-  `.flac`, `.m4a` and `.ogg` (decoder support depends on format/sample rate;
-  target 48 kHz or lower), sorting tracks by path up to 200 tracks. In
-  **Library**, `LEFT` returns Home, selecting the currently playing local track
-  opens Now Playing without restarting it, and holding `SELECT` stops active
-  playback (or returns Home with a notice when stopped).
-- **Now Playing**: Up/Down adjusts volume, Left/Right changes local tracks
-  (using `currentTrackIndex`), Select pauses/resumes, and holding Select stops
-  radio or returns Home while keeping local playback running. A progress bar
-  updates only during active local playback. Album art is read from a
-  same-name `.jpg` beside the track, scaled to fit 130×130 (max 1040×1040 px
-  because TJpgDec scales up to 1/8 with round-up sizing; larger images show
-  `COVER TOO BIG`, and 521–1040 px images snap to 1/8 scale, ~66–130 px), and can be disabled in Settings or the
-  web page.
-- **Radio**: Home → Radio lists quick presets on-device (SomaFM Groove Salad,
-  Secret Agent, Left Coast 70s, Radio Paradise, SmoothLounge). Radio streams
-  and YouTube Music tracks (via YTMusicServer) can also be started from the
-  browser dashboard. The stream-title/artist metadata (ICY/ID3) is parsed and
-  shown on Now Playing.
-- **YTMusic on-device search**: Home → YTMusic connects to YTMusicServer
-  automatically: a custom configured `ytmServer` URL is tried first, otherwise
-  it broadcasts a `YTMUSRV?` UDP probe on port 8766 and falls back through the
-  last active URL, the configured NVS `ytmServer` URL, the persisted Cloudflare
-  `publicUrl`, and `http://192.168.0.5:8765`. `/api/status` is verified before
-  loading `/api/feed?tab=trending&page=0&limit=10&meta=1`; the working base URL
-  and server-reported public URL are persisted in NVS (`ytmActive`,
-  `ytmPublic`). Results are paginated 10 tracks per page and only **3 pages
-  (30 tracks) stay in RAM** at a time. Pressing Down on the last loaded track
-  fetches the next page automatically (`page=1,2,...`), evicting the page
-  farthest from the current selection; pressing Up at the top fetches the
-  previous page, reusing it from RAM instantly when it is still cached.
-  Playing a track automatically advances to the next track when it ends
-  (loading the next page when needed), and if the stream stops around the
-  middle of the track it reloads the same track from 0 s up to 2 times before
-  moving on. Results can be browsed with Up/Down and played with Select.
-  `RIGHT` opens the on-device search keyboard (same 7-row keypad, `GO` runs
-  `/api/search?q=...&limit=10&page=0&meta=1`); `LEFT` returns Home. Holding
-  Select on the loading/results screen opens
-  **SERVER ADDRESS** to enter an IP or Cloudflare link (pre-filled with the
-  current `ytmServer` value; `DEL`, `CLEAR`, `DOT`, `GO`; `GO` saves to NVS and
-  reconnects). Bare `192.168.0.5` becomes `http://192.168.0.5:8765`, while a
-  bare `….trycloudflare.com` host becomes `https://….trycloudflare.com`.
-  Playing a result streams `/stream/<id>.mp3`, sets title/artist for Now
-  Playing, requests `/lyrics/<id>.lrc` first (falling back to LRCLIB), and
-  downloads `/cover/<id>.jpg?size=256` on a dedicated `ytm-cover` worker task
-  so the cover appears in the Now Playing art box once fetched (JPEG stays in
-  RAM while playing; the placeholder shows `YTMUSIC` until then or if the
-  cover is unavailable). Cloudflare Quick Tunnel URLs still change when the server restarts,
-  so the last `publicUrl` is only a fallback until the device can refresh it
-  from `/api/status` on the LAN.
-- **Lyrics**: Up/Down, Left/Right and Select keep working while timed lyrics
-  are visible. Timed LRC appears after 15 seconds without input when available
-  in Now Playing; changing local tracks while lyrics are visible keeps the
-  lyric view active while the next file loads. Lyric size, color, alignment,
-  layout (5 lines, or 3 lines automatically at text size 3 to fit the
-  170×320 panel), scrolling, enable and timing offset are adjustable in
-  Settings → Display → Lyric settings and in the browser dashboard. On the
-  device, select **Offset** and use Left/Right to adjust ±50 ms (range
-  ±60,000 ms); the value is saved to Preferences. Lyric offset is stored as a
-  signed 32-bit millisecond value.
-- Local `.lrc` files are UTF-8; metadata tags are skipped, multiple timestamps
-  on one line are expanded, lines are sorted by timestamp, and up to 200 lines
-  are kept. If a local `.lrc` is missing, LRCLIB exact `/api/get` and fallback
-  `/api/search` are queried from a background FreeRTOS worker (so TLS waits do
-  not block the UI/audio loop). Pending local `.lrc` / `.lrc.miss` writes are
-  queued (up to 6 entries) and flushed when local SD playback stops or switches
-  to radio so audio reads are not interrupted; if the queue fills, the oldest
-  entry is flushed immediately. Uploading a `.lrc` file removes any matching
-  `.lrc.miss` marker.
-- **Wi-Fi portal**: SSID `music DIY by khaidz`, password `music1234`, reachable
-  at `http://music.local` (mDNS) when on the same LAN or `http://192.168.4.1`
-  on the AP. The on-screen keyboard accepts up to 32-byte SSIDs and 63-char
-  WPA2 passwords. It uses a single shared async scan cache, joins/saves up to 8
-  networks (cleaning stale NVS keys), deletes saved networks, shows an AP QR
-  code, controls playback/settings and searches/downloads online audio and
-  covers. The AP is disabled after a stable
-  new Wi-Fi connection (500 ms SSID match) and reboot; connection attempts
-  time out after 20 s. If the AP was disabled for a saved network and that
-  network is lost for 30 s, the hotspot is automatically brought back so the
-  device remains reachable. Hotspot can also be toggled manually; if it is
-  turned off while no station network is connected, it comes back on after
-  30 s as well.
-- **Settings → About** shows firmware version, board/display/DAC, current IP
-  (STA or AP), free heap, free PSRAM, headphone-detect state and AP state.
-  Brightness cycles through 20–100 % on-device; the web slider is limited to
-  5–100 % so the panel cannot be left completely black.
-- **Tìm nhạc trực tuyến (YTMusicServer)**: the browser dashboard's search card
-  queries a YTMusicServer instance directly from the browser (CORS enabled):
+- TFT dùng DMA qua FSPI/SPI2_HOST; SD dùng HSPI/SPI3_HOST. Quét đầu vào chạy
+  trong một task FreeRTOS nhỏ và gửi sự kiện nút bấm về vòng lặp chính/UI. Nút
+  SELECT phát sự kiện nhấn ngắn khi nhả, và phát sự kiện nhấn giữ sau 850 ms,
+  nên giữ SELECT không bao giờ vô tình kích hoạt phát/tạm dừng/phát trước khi
+  chuyển màn hình. UI chỉ vẽ lại khi có thay đổi (dirty-driven) khoảng 30 FPS;
+  I2S dùng DMA.
+- **Home** gồm Music, Radio, YTMusic và Settings. **Music** luôn mở thư viện thẻ
+  SD (kể cả khi một bài đang phát; nó tô sáng bài local đang phát) và quét đệ
+  quy tới 3 cấp thư mục, hỗ trợ `.mp3`, `.wav`, `.flac`, `.m4a` và `.ogg` (khả
+  năng giải mã tùy định dạng/tần số lấy mẫu; nhắm tới 48 kHz trở xuống), sắp xếp
+  bài theo đường dẫn tối đa 200 bài. Trong **Library**, `LEFT` quay về Home;
+  chọn bài local đang phát sẽ mở Now Playing mà không phát lại từ đầu; giữ
+  `SELECT` sẽ dừng phát đang hoạt động (hoặc quay về Home kèm thông báo khi đã
+  dừng).
+- **Now Playing**: Lên/Xuống chỉnh âm lượng, Trái/Phải đổi bài local (dùng
+  `currentTrackIndex`), Select tạm dừng/tiếp tục, giữ Select sẽ dừng radio hoặc
+  quay về Home trong khi vẫn tiếp tục phát nhạc local. Thanh tiến trình chỉ cập
+  nhật khi đang phát nhạc local. Ảnh bìa được đọc từ tệp `.jpg` cùng tên cạnh
+  bài nhạc, co giãn vừa khung 130×130 (tối đa 1040×1040 px vì TJpgDec chỉ co tới
+  1/8 và làm tròn lên kích thước; ảnh lớn hơn hiển thị `COVER TOO BIG`, ảnh
+  521–1040 px tự chuyển sang tỉ lệ 1/8, còn ~66–130 px), có thể tắt trong
+  Settings hoặc trên trang web.
+- **Radio**: Home → Radio liệt kê các kênh nghe nhanh ngay trên thiết bị (SomaFM
+  Groove Salad, Secret Agent, Left Coast 70s, Radio Paradise, SmoothLounge).
+  Stream radio và bài YouTube Music (qua YTMusicServer) cũng có thể phát từ
+  trang điều khiển bằng trình duyệt. Metadata tên bài/nghệ sĩ của stream (ICY/ID3)
+  được phân tích và hiển thị ở Now Playing.
+- **Tìm kiếm YTMusic trên thiết bị**: Home → YTMusic tự kết nối tới YTMusicServer:
+  thử URL `ytmServer` đã cấu hình trước, nếu không thì gửi gói dò UDP `YTMUSRV?`
+  trên cổng 8766 và lần lượt thử URL active gần nhất, URL `ytmServer` đã lưu
+  trong NVS, URL Cloudflare `publicUrl` đã lưu, rồi `http://192.168.0.5:8765`.
+  Kiểm tra `/api/status` trước khi tải `/api/feed?tab=trending&page=0&limit=10&meta=1`;
+  URL gốc hoạt động được và URL công khai do server báo sẽ được lưu vào NVS
+  (`ytmActive`, `ytmPublic`). Kết quả phân trang 10 bài/trang và chỉ **3 trang
+  (30 bài) nằm trong RAM** tại một thời điểm. Bấm Xuống ở bài cuối đã tải sẽ tự
+  lấy trang tiếp theo (`page=1,2,...`), loại bỏ trang xa bài đang chọn nhất;
+  bấm Lên ở đầu danh sách sẽ lấy trang trước, dùng lại ngay từ RAM nếu trang đó
+  còn trong bộ nhớ đệm. Khi phát hết một bài, tự chuyển sang bài kế tiếp (tải
+  thêm trang nếu cần); nếu stream dừng khoảng giữa bài, tự tải lại chính bài đó
+  từ đầu tối đa 2 lần rồi mới chuyển bài. Dùng Lên/Xuống để duyệt kết quả và
+  Select để phát. `RIGHT` mở bàn phím tìm kiếm trên thiết bị (cùng bàn phím 7
+  hàng; `GO` chạy `/api/search?q=...&limit=10&page=0&meta=1`); `LEFT` quay về
+  Home. Giữ Select ở màn hình đang tải/kết quả sẽ mở **SERVER ADDRESS** để nhập
+  IP hoặc link Cloudflare (điền sẵn giá trị `ytmServer` hiện tại; `DEL`,
+  `CLEAR`, `DOT`, `GO`; `GO` lưu vào NVS và kết nối lại). Nhập `192.168.0.5`
+  trần sẽ thành `http://192.168.0.5:8765`, còn host `….trycloudflare.com` trần
+  sẽ thành `https://….trycloudflare.com`.
+  Khi phát kết quả, stream `/stream/<id>.mp3`, đặt tên bài/nghệ sĩ cho Now
+  Playing, yêu cầu `/lyrics/<id>.lrc` trước (fallback sang LRCLIB), và tải
+  `/cover/<id>.jpg?size=256` trên task `ytm-cover` riêng để ảnh bìa hiện ra
+  trong khung Now Playing khi tải xong (JPEG được giữ trong RAM khi phát; trong
+  lúc chờ hoặc nếu không có ảnh sẽ hiển thị `YTMUSIC`). URL Cloudflare Quick
+  Tunnel vẫn đổi mỗi khi server khởi động lại, nên `publicUrl` cuối chỉ là
+  phương án dự phòng cho tới khi thiết bị làm mới được từ `/api/status` trong LAN.
+- **Lời bài hát**: Lên/Xuống, Trái/Phải và Select vẫn hoạt động khi lời bài hát
+  theo thời gian đang hiển thị. LRC đồng bộ xuất hiện sau 15 giây không thao tác
+  nếu có trong Now Playing; đổi bài local khi lời đang hiển thị vẫn giữ màn hình
+  lời trong lúc tải tệp kế tiếp. Cỡ chữ, màu chữ, căn lề, bố cục (5 dòng, hoặc
+  tự động 3 dòng ở cỡ chữ 3 để vừa màn hình 170×320), chạy chữ, bật/tắt lời và
+  độ lệch thời gian chỉnh được trong Settings → Display → Lyric settings và trên
+  trang điều khiển bằng trình duyệt. Trên thiết bị, chọn **Offset** rồi dùng
+  Trái/Phải để chỉnh ±50 ms (phạm vi ±60.000 ms); giá trị được lưu vào
+  Preferences. Độ lệch lời được lưu dưới dạng số nguyên 32-bit có dấu tính bằng
+  mili giây.
+- Tệp `.lrc` local dùng UTF-8; bỏ qua thẻ metadata, tách nhiều mốc thời gian
+  trên cùng một dòng, sắp xếp dòng theo thời gian và giữ tối đa 200 dòng. Nếu
+  thiếu `.lrc` local, LRCLIB `/api/get` chính xác và fallback `/api/search` được
+  truy vấn từ một task FreeRTOS chạy nền (nên việc chờ TLS không làm treo vòng
+  lặp UI/âm thanh). Các lệnh ghi `.lrc` / `.lrc.miss` local đang chờ được xếp
+  hàng (tối đa 6 mục) và ghi ra khi phát SD local dừng hoặc chuyển sang radio để
+  không làm gián đoạn việc đọc âm thanh; nếu hàng đầy, mục cũ nhất được ghi ngay
+  lập tức. Tải lên tệp `.lrc` sẽ xóa mọi marker `.lrc.miss` khớp tên.
+- **Cổng Wi-Fi**: SSID `music DIY by khaidz`, mật khẩu `music1234`, truy cập
+  qua `http://music.local` (mDNS) khi cùng LAN hoặc `http://192.168.4.1` trên
+  AP. Bàn phím trên màn hình nhận SSID tối đa 32 byte và mật khẩu WPA2 tối đa
+  63 ký tự. Nó dùng một bộ đệm quét async dùng chung, kết nối/lưu tối đa 8 mạng
+  (dọn khóa NVS cũ), xóa mạng đã lưu, hiển thị mã QR AP, điều khiển phát/cài
+  đặt và tìm/tải âm thanh trực tuyến cùng ảnh bìa. AP bị tắt sau khi kết nối
+  Wi-Fi mới ổn định (khớp SSID 500 ms) và khởi động lại; các lần thử kết nối
+  hết hạn sau 20 giây. Nếu AP đã bị tắt cho một mạng đã lưu mà mạng đó mất
+  trong 30 giây, hotspot sẽ tự bật lại để thiết bị vẫn truy cập được. Hotspot
+  cũng có thể bật/tắt thủ công; nếu bị tắt khi không có mạng station nào kết
+  nối, nó cũng tự bật lại sau 30 giây.
+- **Settings → About** hiển thị phiên bản firmware, bo màn hình/DAC, IP hiện tại
+  (STA hoặc AP), heap trống, PSRAM trống, trạng thái phát hiện tai nghe và trạng
+  thái AP. Trên thiết bị, độ sáng xoay vòng 20–100 %; slider trên web giới hạn
+  5–100 % để màn hình không thể bị tối hoàn toàn.
+- **Tìm nhạc trực tuyến (YTMusicServer)**: thẻ tìm kiếm trên trang điều khiển
+  bằng trình duyệt truy vấn trực tiếp một máy chủ YTMusicServer (đã bật CORS):
   `/api/feed?tab=trending|vpop|usuk|lofi|ballad|remix&page=N&limit=20&meta=1`
-  for suggestions and `/api/search?q=...&tab=<category>&page=N&limit=20&meta=1`
-  for free-text search. A **Trang tiếp theo →** button appears while the server
-  reports `hasMore`. Clicking a category chip while the search box still has a
-  query re-searches that query inside the chosen category instead of replacing
-  it with the generic trending feed (V-Pop → `vpop`, US-UK → `us-uk`, Lo-Fi →
-  `lofi`, Ballad → `ballad`, Remix → `remix`). The server's built-in Web UI
-  has the same next-page button, category-aware search and auto-next playback.
-  Results show cover art, title, artist, album and duration. **Phát** sends the track's stream URL to
-  the player (`/api/control` action `url`, with `name`, `artist`, `saveUrl`,
-  `lyricUrl` and `coverUrl`, so the TFT Now Playing also downloads and shows
-  the cover); **Lưu SD** opens the existing Save sheet pointed at the server's
-  `/download/<id>.mp3` URL (which has `Content-Length`) and passes `lyricUrl`
-  plus `coverUrl`; the sheet offers **Lưu kèm lời bài hát .lrc** and **Lưu kèm
-  ảnh bìa .jpg** options, and the firmware stores `<name>.jpg` (validated as
-  JPEG, max 2 MB) beside the MP3. `/api/save/options` also exposes `coverUrl`
-  for a currently playing YTMusic stream. For YTMusic playback from the
-  dashboard, a state poll notices when the ESP32 stream ends and automatically
-  sends the next track from the loaded list (or loads the next page first).
-  The server URL defaults to `http://192.168.0.5:8765` and can be changed
-  in the card's open **Kết nối máy chủ (IP / Cloudflare)** section: enter a LAN
-  IP (`192.168.0.5`, `192.168.0.5:8765`) or paste a Cloudflare link
-  (`https://….trycloudflare.com`). Both the browser and firmware normalize
-  bare IPs/hosts to `http://`/`https://` (adding `:8765` for LAN hosts) before
-  saving; the value is persisted in NVS as `ytmServer` via `/api/control`
-  action `ytm_server` and shared with the TFT server screen, while `/api/state`
-  reports `ytmServer` plus the TFT-discovered `ytmActive`/`ytmPublic` URLs.
-  A Quick Tunnel URL also works when the browser is away from the LAN, but
-  changes each time the tunnel restarts. Legacy `/audius`, `/radio`,
-  `/catalog` routes remain available.
-- The browser dashboard polls `/api/state` every 1.5 seconds and fetches
-  `/api/tracks` only when `libraryVersion` or `trackCount` changes, preserving
-  scroll position and focused controls while dragging. Admin/status text is
-  UTF-8; catalog, radio and Audius result pages include UTF-8 charset/meta
-  tags. Uploads are restricted to allowed audio/lyric/cover extensions and
-  FAT32-safe filenames and cleaned up on failure; downloads are limited to
-  25 MB (covers 2 MB, verified by JPEG magic bytes), run one at a time via
-  `/api/download` + `/api/job`, and write through a temporary `.part` file. The URL
-  submitted to `/download` or `/api/download` must start with `https://`; only
-  redirect targets may switch to `http://`. HTTP downloads/searches follow
-  manual redirects and decode `Transfer-Encoding: chunked`.
-- MP3/WAV/FLAC/M4A/OGG playback from SD, online MP3/AAC streams, YouTube
-  Music (via YTMusicServer), Audius, Radio Browser, SomaFM, Radio Paradise and
-  SmoothLounge are integrated. HLS playlist links may be catalogued but
-  decoder compatibility depends on stream details.
-- ESP32-S3 does not support Bluetooth Classic A2DP. Use an external transmitter
-  if Bluetooth headphone output is required.
+  cho gợi ý và `/api/search?q=...&tab=<category>&page=N&limit=20&meta=1` cho
+  tìm kiếm tự do. Nút **Trang tiếp theo →** xuất hiện khi server báo còn
+  `hasMore`. Bấm một chip danh mục khi ô tìm kiếm vẫn còn từ khóa sẽ tìm lại
+  từ khóa đó trong danh mục đã chọn thay vì thay bằng feed thịnh hành chung
+  (V-Pop → `vpop`, US-UK → `us-uk`, Lo-Fi → `lofi`, Ballad → `ballad`, Remix →
+  `remix`). Web UI tích hợp sẵn của server cũng có nút trang tiếp theo, tìm
+  theo danh mục và tự động chuyển bài. Kết quả hiển thị ảnh bìa, tên bài, nghệ
+  sĩ, album và thời lượng. **Phát** gửi URL stream của bài tới máy phát
+  (`/api/control` action `url`, kèm `name`, `artist`, `saveUrl`, `lyricUrl` và
+  `coverUrl` để Now Playing trên TFT cũng tải và hiển thị ảnh bìa); **Lưu SD**
+  mở sheet Lưu hiện có trỏ tới URL `/download/<id>.mp3` của server (có
+  `Content-Length`) và truyền `lyricUrl` cùng `coverUrl`; sheet có các tùy chọn
+  **Lưu kèm lời bài hát .lrc** và **Lưu kèm ảnh bìa .jpg**, firmware lưu tệp
+  `<name>.jpg` (kiểm tra là JPEG, tối đa 2 MB) cạnh file MP3. `/api/save/options`
+  cũng trả về `coverUrl` cho stream YTMusic đang phát. Với nhạc YTMusic phát từ
+  trang điều khiển, việc poll trạng thái nhận biết khi stream trên ESP32 kết
+  thúc và tự động gửi bài kế tiếp trong danh sách đã tải (hoặc tải trang kế tiếp
+  trước). URL server mặc định là `http://192.168.0.5:8765` và có thể đổi trong
+  mục **Kết nối máy chủ (IP / Cloudflare)** đang mở của thẻ: nhập IP LAN
+  (`192.168.0.5`, `192.168.0.5:8765`) hoặc dán link Cloudflare
+  (`https://….trycloudflare.com`). Cả trình duyệt và firmware đều chuẩn hóa IP/host
+  trần thành `http://`/`https://` (thêm `:8765` cho host LAN) trước khi lưu; giá
+  trị được lưu vào NVS với khóa `ytmServer` qua action `/api/control`
+  `ytm_server` và dùng chung với màn hình server trên TFT, còn `/api/state` báo
+  `ytmServer` cùng các URL `ytmActive`/`ytmPublic` do TFT phát hiện được. URL
+  Quick Tunnel cũng hoạt động khi trình duyệt ở ngoài LAN, nhưng đổi mỗi lần
+  tunnel khởi động lại. Các route cũ `/audius`, `/radio`, `/catalog` vẫn còn.
+- Trang điều khiển bằng trình duyệt poll `/api/state` mỗi 1,5 giây và chỉ lấy
+  `/api/tracks` khi `libraryVersion` hoặc `trackCount` thay đổi, giữ nguyên vị
+  trí cuộn và control đang focus trong lúc kéo. Văn bản admin/trạng thái dùng
+  UTF-8; các trang kết quả catalog, radio và Audius có thẻ charset/meta UTF-8.
+  Tải lên bị giới hạn ở phần mở rộng âm thanh/lời/bìa cho phép và tên tệp an
+  toàn FAT32, được dọn sạch khi lỗi; tải xuống giới hạn 25 MB (ảnh bìa 2 MB,
+  kiểm tra magic bytes JPEG), chạy lần lượt qua `/api/download` + `/api/job`,
+  và ghi qua tệp tạm `.part`. URL gửi tới `/download` hoặc `/api/download` phải
+  bắt đầu bằng `https://`; chỉ URL đích chuyển hướng mới được chuyển sang
+  `http://`. Tải xuống/tìm kiếm HTTP tự xử lý chuyển hướng thủ công và giải mã
+  `Transfer-Encoding: chunked`.
+- Phát MP3/WAV/FLAC/M4A/OGG từ thẻ SD, stream MP3/AAC trực tuyến, YouTube Music
+  (qua YTMusicServer), Audius, Radio Browser, SomaFM, Radio Paradise và
+  SmoothLounge đều được tích hợp. Link playlist HLS có thể được đưa vào catalog
+  nhưng khả năng giải mã phụ thuộc chi tiết stream.
+- ESP32-S3 không hỗ trợ Bluetooth Classic A2DP. Cần dùng bộ truyền ngoài nếu
+  muốn nghe qua tai nghe Bluetooth.
 
 ## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.1.0)
 
-The single offline web page (`/`, stored in flash as `PROGMEM` `ADMIN_PAGE_HTML`
-in `src/web_ui.h`; inline CSS/JS/SVG only, no CDN or external fonts) keeps the
-original control cards in the **Điều khiển** tab and adds two touch-first areas:
+Trang web offline duy nhất (`/`, lưu trong flash dưới dạng chuỗi `PROGMEM`
+`ADMIN_PAGE_HTML` trong `src/web_ui.h`; chỉ dùng CSS/JS/SVG inline, không CDN hay
+font ngoài) giữ các thẻ điều khiển gốc trong tab **Điều khiển** và thêm hai khu
+vực tối ưu cho cảm ứng:
 
-- **Save to SD (Now Playing / Đang phát)**: the SD-download icon opens a bottom
-  sheet with the current source (or `Đã có trên SD` lock when a local track is
-  playing), up to 6 quick recent online sources, and editable FAT32-safe
-  filename (prefilled from `Artist - Title`, extension guessed from URL/HTTP
-  `Content-Type`). Destination folder is chosen from real SD folders. If the
-  source has cached lyrics, `Lưu kèm lời bài hát .lrc (nếu có)` is checked by
-  default and written next to the audio with the same basename. Before download
-  the UI probes the link (HTTP HEAD/GET metadata), then checks SD mount, folder
-  and duplicates. Duplicate names offer `Hủy` / `Đổi tên tự động (_1, _2…)` /
-  `Ghi đè`. Confirming pushes one job through the existing `webJobQueue`
-  (`JOB_SAVE`) using the new `src/main.cpp` network path: 4 KB buffered HTTP
-  read → temp `.part` on SD → rename only on 100 % success. Network errors or
-  cancel remove the temp file. The control card and sheet poll
-  `/api/save/status` for `Lưu SD → Đang lưu X% (Hủy) → Đã lưu / Lỗi` and refresh
-  the SD library, folder list and saved-music badge automatically after save.
-- **Saved music (Nhạc đã lưu)**: the SD+notes icon (with optional count badge)
-  opens a slide-in drawer without interrupting playback. It walks the SD card
-  for firmware-supported audio (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`), shows
-  folder/size and a `.lrc` badge, with filename search and folder filter chips.
-  Tap plays immediately (`/api/sd/play`); the per-item `⋮` menu offers Play now,
-  preview `.lrc`, open the folder in **Quản lý SD**, and Delete (with a checkbox
-  to delete the matching `.lrc`). Empty states offer `Gắn lại SD`. The firmware
-  has no play queue, so queue actions are intentionally omitted.
-- **Quản lý SD** tab: storage card (mount status `Đã gắn`/`Chưa gắn`/`Lỗi`,
-  used/total bar, free space, counts of folders/audio/`.lrc`, safe
-  `Ngắt an toàn (Unmount)` and `Gắn lại (Remount)`), horizontally scrollable
-  filter chips (`Tất cả | Nhạc | Lời (.lrc) | Thư mục | Tệp tạm (.part/.tmp) |
-  Khác`), breadcrumb + Up, search, sort (name, size, type, newest by SD
-  timestamp), list/grid toggle, and pagination (`48` items per page, `Tải thêm`).
-  Per-type inline SVG icons, size/child count and badges. Tapping a folder opens
-  it; tapping audio plays it immediately; `.lrc`/`.txt` files under 64 KB open a
-  read-only preview; other files show info. `⋮` context actions: Play now (audio),
-  Download to phone (streamed in 4 KB chunks), Rename (extension enforced;
-  offers to rename the matching `.lrc`), Move (folder picker), Copy (buffered in
-  4 KB, checks free space, temp `.part` then rename), Info (path, size, format),
-  Delete (confirmation; asks to delete matching `.lrc`; deleting the current
-  track stops playback). `Chọn`/long-press enters multi-select with a sticky bar
-  (Chọn tất cả, Bỏ chọn, Di chuyển, Xóa). FAB (+): create folder, upload files
-  from phone (multi-file streaming multipart directly to SD via WebServer upload
-  callbacks → `.part` → rename, never buffering the whole file; per-file percent
-  progress and Cancel), clean temp files (`.part`/`.tmp`), rescan library.
+- **Lưu vào SD (Now Playing / Đang phát)**: biểu tượng tải xuống SD mở bottom
+  sheet với nguồn phát hiện tại (hoặc khóa `Đã có trên SD` khi đang phát bài
+  local), tối đa 6 nguồn trực tuyến gần đây để chọn nhanh, và tên tệp an toàn
+  FAT32 có thể sửa (điền sẵn từ `Artist - Title`, phần mở rộng đoán từ URL/HTTP
+  `Content-Type`). Thư mục đích chọn từ các thư mục SD thật. Nếu nguồn có lời
+  bài hát đã cache, `Lưu kèm lời bài hát .lrc (nếu có)` được tích sẵn và ghi
+  cạnh file âm thanh cùng tên gốc. Trước khi tải, UI dò link (HTTP HEAD/GET
+  metadata), rồi kiểm tra gắn SD, thư mục và trùng tên. Tên trùng cho các lựa
+  chọn `Hủy` / `Đổi tên tự động (_1, _2…)` / `Ghi đè`. Khi xác nhận, một job
+  được đẩy qua `webJobQueue` hiện có (`JOB_SAVE`) dùng đường mạng mới trong
+  `src/main.cpp`: đọc HTTP có đệm 4 KB → tệp tạm `.part` trên SD → chỉ đổi tên
+  khi thành công 100 %. Lỗi mạng hoặc hủy sẽ xóa tệp tạm. Thẻ điều khiển và
+  sheet poll `/api/save/status` để hiển thị `Lưu SD → Đang lưu X% (Hủy) → Đã lưu
+  / Lỗi` và tự động làm mới thư viện SD, danh sách thư mục và badge nhạc đã lưu
+  sau khi lưu.
+- **Nhạc đã lưu (Saved music)**: biểu tượng SD+notes (có badge số lượng tùy
+  chọn) mở drawer trượt vào mà không làm gián đoạn phát nhạc. Nó quét thẻ SD
+  tìm âm thanh firmware hỗ trợ (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`), hiển
+  thị thư mục/dung lượng và badge `.lrc`, có tìm kiếm theo tên tệp và chip lọc
+  thư mục. Bấm vào sẽ phát ngay (`/api/sd/play`); menu `⋮` từng mục có Phát
+  ngay, xem trước `.lrc`, mở thư mục trong **Quản lý SD**, và Xóa (có checkbox
+  xóa `.lrc` khớp tên). Trạng thái rỗng có nút `Gắn lại SD`. Firmware không có
+  hàng đợi phát, nên cố ý bỏ các hành động liên quan hàng đợi.
+- Tab **Quản lý SD**: thẻ dung lượng (trạng thái gắn `Đã gắn`/`Chưa gắn`/`Lỗi`,
+  thanh đã dùng/tổng, dung lượng trống, số lượng thư mục/âm thanh/`.lrc`, nút
+  `Ngắt an toàn (Unmount)` và `Gắn lại (Remount)` an toàn), chip lọc cuộn ngang
+  (`Tất cả | Nhạc | Lời (.lrc) | Thư mục | Tệp tạm (.part/.tmp) | Khác`),
+  breadcrumb + Lên, tìm kiếm, sắp xếp (tên, dung lượng, loại, mới nhất theo
+  timestamp SD), chuyển danh sách/lưới, và phân trang (`48` mục/trang, `Tải
+  thêm`). Có icon SVG inline theo từng loại, dung lượng/số mục con và badge.
+  Bấm thư mục để mở; bấm âm thanh để phát ngay; tệp `.lrc`/`.txt` dưới 64 KB mở
+  xem trước chỉ đọc; tệp khác hiển thị thông tin. Hành động ngữ cảnh `⋮`:
+  Phát ngay (âm thanh), Tải về điện thoại (stream từng khối 4 KB), Đổi tên (ép
+  đúng phần mở rộng; hỏi đổi tên `.lrc` khớp tên), Di chuyển (chọn thư mục), Sao
+  chép (đệm 4 KB, kiểm tra dung lượng trống, tệp tạm `.part` rồi đổi tên), Thông
+  tin (đường dẫn, dung lượng, định dạng), Xóa (xác nhận; hỏi xóa `.lrc` khớp
+  tên; xóa bài đang phát sẽ dừng phát). `Chọn`/nhấn giữ vào chế độ chọn nhiều
+  với thanh gắn dưới (Chọn tất cả, Bỏ chọn, Di chuyển, Xóa). FAB (+): tạo thư
+  mục, tải tệp từ điện thoại lên (multipart streaming nhiều tệp trực tiếp vào
+  SD qua callback upload của WebServer → `.part` → đổi tên, không đệm toàn bộ
+  tệp; tiến trình phần trăm từng tệp và Hủy), dọn tệp tạm (`.part`/`.tmp`),
+  quét lại thư viện.
 
-### New HTTP APIs (`src/main.cpp`)
+### API HTTP mới (`src/main.cpp`)
 
-- Save flow: `GET /api/save/options`, `POST /api/save/probe`,
+- Luồng lưu: `GET /api/save/options`, `POST /api/save/probe`,
   `GET /api/save/probe_result?id=`, `POST /api/save/check`,
   `POST /api/save/start` (`url`, `folder`, `filename`, `dupe`,
   `withLyric`), `GET /api/save/status`, `POST /api/save/cancel`.
-- Saved library: `GET /api/saved?q=&folder=`.
-- SD manager: `GET /api/sd/storage`, `GET /api/sd/list`
+- Thư viện đã lưu: `GET /api/saved?q=&folder=`.
+- Quản lý SD: `GET /api/sd/storage`, `GET /api/sd/list`
   (`path`, `filter`, `sort`, `order`, `q`, `offset`, `limit` ≤ 50),
   `GET /api/sd/folders?exclude=`, `GET /api/sd/preview?path=`,
   `GET /api/sd/download?path=`, `POST /api/sd/mkdir`, `POST /api/sd/rename`,
   `POST /api/sd/move`, `POST /api/sd/copy`, `POST /api/sd/delete`,
   `POST /api/sd/clean_temp`, `POST /api/sd/play`, `POST /api/sd/unmount`,
   `POST /api/sd/remount`, `POST /api/sd/rescan`, `POST /api/sd/upload?folder=`.
-- `/api/state` now also returns `trackPath` and `sourceUrl` so the UI can show
-  the SD file and detect an online source eligible for saving.
+- `/api/state` hiện cũng trả về `trackPath` và `sourceUrl` để UI hiển thị tệp SD
+  và nhận biết nguồn trực tuyến đủ điều kiện để lưu.
 
-### Safety and limits
+### An toàn và giới hạn
 
-- All SD paths go through `sdNormalizePath()`: rejects `..`, `\`, NUL bytes,
-  empty/dot segments, system names (`.`, hidden names, `System Volume
+- Mọi đường dẫn SD đều đi qua `sdNormalizePath()`: từ chối `..`, `\`, byte NUL,
+  phân đoạn rỗng/dấu chấm, tên hệ thống (`.`, tên ẩn, `System Volume
   Information`, `wifi.txt`, `wifi.json`, `config.json`, `settings.json`,
-  `cbi-config.json`, `cbi-player.json`), overlong paths and FAT32-illegal
-  characters. Those system files are hidden from listings and protected from
-  rename/move/copy/delete/overwrite. Moving/copying a folder into itself or its
-  own subfolder is refused (`into_self`); same-card moves use direct `rename`.
-- SD access is serialized with the `sdMutex` semaphore; metadata/status use
-  `saveMutex`. Mutating SD operations and save jobs are mutually exclusive with
-  `downloadBusy` (HTTP 409 when busy); uploads/renames/deletes/save jobs stop
-  local SD playback first so I2S reads are not corrupted. `webJobQueue` still
-  has `maxWebJobs = 4`; only one download/save job runs at a time.
-- **Not directly saveable**: HLS/playlist links (`.m3u8`, `.m3u`, `.pls`),
-  live/ICY streams, `text/html`, JSON, non-audio content types, unknown-length
-  non-chunked responses, files over 25 MB, unsupported/wrong schemes and
-  sources when Wi-Fi is disconnected. Probe returns a clear reason and locks the
-  save button. Note that a remote server may ignore a range/HEAD request and
-  send metadata only until the probe closes the connection.
-- Uploads/copies write through `.part` and rename on completion; copies check
-  free space and preserve at least 64 KB headroom. Deleting/cleaning asks for
-  confirmation; temp files are limited to `.part`/`.tmp`.
-- Saved-music results are capped (300 tracks / 2000 visited entries / depth 6);
-  SD listing walks one folder per page; storage stats walk capped at 2000
-  entries / depth 7. Preview only supports `.lrc`/`.txt` below 64 KB.
-- All UI assets are inline and offline-friendly: no CDN, external font, JS or
-  CSS. The page is stored as a PROGMEM raw string and served with `send_P`.
+  `cbi-config.json`, `cbi-player.json`), đường dẫn quá dài và ký tự không hợp lệ
+  FAT32. Các tệp hệ thống này bị ẩn khỏi danh sách và được bảo vệ khỏi đổi
+  tên/di chuyển/sao chép/xóa/ghi đè. Di chuyển/sao chép thư mục vào chính nó
+  hoặc thư mục con của nó bị từ chối (`into_self`); di chuyển trong cùng thẻ dùng
+  `rename` trực tiếp.
+- Truy cập SD được tuần tự hóa bằng semaphore `sdMutex`; metadata/trạng thái dùng
+  `saveMutex`. Các thao tác thay đổi SD và job lưu loại trừ lẫn nhau với
+  `downloadBusy` (HTTP 409 khi bận); upload/đổi tên/xóa/job lưu dừng phát SD
+  local trước để việc đọc I2S không bị hỏng. `webJobQueue` vẫn có `maxWebJobs = 4`;
+  chỉ một job tải xuống/lưu chạy tại một thời điểm.
+- **Không lưu trực tiếp được**: link HLS/playlist (`.m3u8`, `.m3u`, `.pls`),
+  stream live/ICY, `text/html`, JSON, content type không phải âm thanh, phản hồi
+  không chunked mà không rõ độ dài, tệp trên 25 MB, scheme sai/không hỗ trợ và
+  nguồn khi Wi-Fi mất kết nối. Probe trả lý do rõ ràng và khóa nút lưu. Lưu ý
+  server từ xa có thể bỏ qua yêu cầu range/HEAD và chỉ gửi metadata cho tới khi
+  probe đóng kết nối.
+- Upload/sao chép ghi qua `.part` và đổi tên khi hoàn tất; bản sao kiểm tra dung
+  lượng trống và giữ ít nhất 64 KB dự phòng. Xóa/dọn cần xác nhận; tệp tạm chỉ
+  giới hạn `.part`/`.tmp`.
+- Kết quả nhạc đã lưu bị giới hạn (300 bài / 2000 mục đã duyệt / độ sâu 6); liệt
+  kê SD duyệt một thư mục mỗi trang; thống kê dung lượng duyệt tối đa 2000 mục /
+  độ sâu 7. Xem trước chỉ hỗ trợ `.lrc`/`.txt` dưới 64 KB.
+- Toàn bộ tài nguyên UI đều inline và thân thiện offline: không CDN, font ngoài,
+  JS hay CSS ngoài. Trang được lưu dưới dạng chuỗi raw PROGMEM và phục vụ bằng
+  `send_P`.
 
-## Tasks and current limitations
+## Tác vụ và giới hạn hiện tại
 
-Audio, UI, and WebServer state have a single main-loop owner, while Wi-Fi, LwIP,
-the lyric-lookup worker (`lyricWorkerTask`), the YTMusic search/discovery
-worker (`ytmWorkerTask`), and the web network worker
-(`networkWorkerTask`) run in separate FreeRTOS tasks. Remote catalog searches
-(Internet Archive capped at 4 results/20 s and 128 KB metadata per item, Radio
-Browser, Audius), Audius/Radio stream resolution, and `/download` /
-`/api/download` run asynchronously through `webJobQueue` (`maxWebJobs = 4`)
-and report progress via `/job` and `/api/job`, marshaling playback commands
-back to the main loop over `playbackQueue`. YTMusicServer search/feed requests
-are made by the browser dashboard directly, and by the ESP32's `ytmWorkerTask`
-for the on-device YTMusic screen; the selected stream, SD save download and
-optional `.lrc` fetch pass through the firmware. Only `/preset`,
-`/radio/custom`, `/api/control?action=url`, and the TFT YTMusic result
-selection call `playRadio()`; the web handlers run from the main loop, while
-asynchronous resolution jobs post playback commands through `playbackQueue`.
-Running multiple concurrent TLS connections (stream + lyric worker + web
-worker) increases internal DRAM pressure, so only one SD download is permitted
-at a time (`downloadBusy`).
+Âm thanh, UI và trạng thái WebServer có một chủ sở hữu duy nhất là vòng lặp chính,
+trong khi Wi-Fi, LwIP, worker tra lời bài hát (`lyricWorkerTask`), worker
+tìm/dò YTMusic (`ytmWorkerTask`), và worker mạng web (`networkWorkerTask`) chạy
+trong các task FreeRTOS riêng. Tìm kiếm catalog từ xa (Internet Archive giới hạn
+4 kết quả/20 giây và 128 KB metadata mỗi mục; Radio Browser, Audius), phân giải
+stream Audius/Radio, và `/download` / `/api/download` chạy bất đồng bộ qua
+`webJobQueue` (`maxWebJobs = 4`) và báo tiến trình qua `/job` và `/api/job`,
+chuyển các lệnh phát về vòng lặp chính qua `playbackQueue`. Các yêu cầu
+search/feed tới YTMusicServer được thực hiện trực tiếp bởi trang điều khiển
+trình duyệt, và bởi `ytmWorkerTask` của ESP32 cho màn hình YTMusic trên thiết
+bị; stream đã chọn, tải lưu vào SD và tải `.lrc` tùy chọn đi qua firmware. Chỉ
+`/preset`, `/radio/custom`, `/api/control?action=url`, và lựa chọn kết quả
+YTMusic trên TFT gọi `playRadio()`; các handler web chạy từ vòng lặp chính,
+trong khi job phân giải bất đồng bộ gửi lệnh phát qua `playbackQueue`. Mở nhiều
+kết nối TLS đồng thời (stream + worker lời + worker web) làm tăng áp lực DRAM
+nội bộ, nên chỉ cho phép một lần tải SD tại một thời điểm (`downloadBusy`).
 
-SD upload, download and rescans stop local playback before accessing the card.
-Do not write/rescan the SD while a local track is open. Radio playback streams
-from Wi-Fi and is unaffected by local SD operations.
+Upload, tải xuống và quét lại SD đều dừng phát local trước khi truy cập thẻ.
+Không ghi/quét lại SD trong khi một bài local đang mở. Phát radio stream qua
+Wi-Fi và không bị ảnh hưởng bởi thao tác SD local.
 
-## Security note
+## Ghi chú bảo mật
 
-All HTTPS requests currently use `WiFiClientSecure::setInsecure()` so server
-certificates are not validated. This is a DIY/convenience tradeoff suitable
-only for trusted home networks and non-sensitive streams; do not expose the
-player's admin page to the public internet or send credentials you care about
-over untrusted networks. If hardened HTTPS is needed, install a CA bundle or
-pinned certificate and remove `setInsecure()`.
+Tất cả yêu cầu HTTPS hiện dùng `WiFiClientSecure::setInsecure()` nên chứng chỉ
+server không được xác thực. Đây là đánh đổi DIY/tiện lợi, chỉ phù hợp với mạng
+gia đình tin cậy và stream không nhạy cảm; không đưa trang admin của máy phát ra
+Internet công khai hoặc gửi thông tin đăng nhập quan trọng qua mạng không tin
+cậy. Nếu cần HTTPS chắc chắn, hãy cài CA bundle hoặc chứng chỉ pin và bỏ
+`setInsecure()`.
 
-## Flash and setup
+## Flash và thiết lập
 
-`platformio.ini` uses `qio_opi`, 16 MB flash, OPI PSRAM, USB CDC on boot
-(`monitor_dtr = 0`, `monitor_rts = 0`) and a custom table with two 5 MB OTA app
-slots plus SPIFFS. The project uses C++20
-and pinned library versions (`GFX Library for Arduino@1.5.0`,
-`ESP32-audioI2S@4.0.0`, `TJpg_Decoder@1.1.0`, `ArduinoJson@7.4.2`,
-`U8g2@2.36.17`, `QRCode`). See `platformio.ini` for the exact dependencies.
+`platformio.ini` dùng `qio_opi`, flash 16 MB, OPI PSRAM, USB CDC khi khởi động
+(`monitor_dtr = 0`, `monitor_rts = 0`) và bảng partition tùy chỉnh với hai slot
+ứng dụng OTA 5 MB cùng SPIFFS. Dự án dùng C++20 và phiên bản thư viện được ghim
+(`GFX Library for Arduino@1.5.0`, `ESP32-audioI2S@4.0.0`, `TJpg_Decoder@1.1.0`,
+`ArduinoJson@7.4.2`, `U8g2@2.36.17`, `QRCode`). Xem `platformio.ini` để biết
+dependencies chính xác.
 
-Before soldering: verify the exact carrier's GPIO map, TPA6132A2 LP/LN/RP/RN
-polarity, ST7789 dimensions/offset/rotation and BLK PWM compatibility, SD
-supply (3.3 V vs 5 V module), the 100 nF battery-divider capacitor and LiPo
-charger/protection circuit. Then test in order: TFT DMA, SD mount at 10 MHz,
-PCM5102A I2S at low volume, TPA/jacks and headphone-detect polarity, then
-Wi-Fi + stream + lyrics + portal upload/download, checking audio continuity
-and free heap/PSRAM.
+Trước khi hàn: kiểm tra sơ đồ GPIO của đúng bo mạch carrier, cực tính
+TPA6132A2 LP/LN/RP/RN, kích thước/offset/xoay của ST7789 và tương thích PWM BLK,
+nguồn cấp SD (module 3.3 V hay 5 V), tụ 100 nF của cầu phân áp pin và mạch
+sạc/bảo vệ LiPo. Sau đó kiểm tra theo thứ tự: DMA TFT, gắn SD ở 10 MHz, I2S
+PCM5102A ở âm lượng thấp, TPA/giắc tai nghe và cực tính phát hiện tai nghe, rồi
+Wi-Fi + stream + lời bài hát + upload/download cổng web, kiểm tra độ liên tục
+âm thanh và heap/PSRAM trống.
 
-## Online source probe (2026-12-21)
+## Thăm dò nguồn trực tuyến (2026-12-21)
 
-- Audius unauthenticated search returned JSON and a track stream endpoint
-  redirected to audio/mpeg during a read-only probe. Stream resolution
-  disables redirect following and reads the `Location` header (accepting
-  `http://` or `https://` resolved targets).
-- Radio Browser returned station JSON including VOV3; VOV3 resolved to HLS.
-- SomaFM, Radio Paradise and SmoothLounge test links returned MP3 data.
-- Free Music Archive is not integrated because its API was shut down and
-  direct hotlink playback is disallowed; see
-  [FMA developer guidance](https://freemusicarchive.org/app-developers/).
-- Audius does not promise 320 kbps, and not every track is streamable/downloadable.
+- Tìm kiếm Audius không cần xác thực trả về JSON và endpoint stream bài hát
+  chuyển hướng tới `audio/mpeg` trong đợt thăm dò chỉ đọc. Phân giải stream tắt
+  theo dõi chuyển hướng và đọc header `Location` (chấp nhận đích đã phân giải
+  dạng `http://` hoặc `https://`).
+- Radio Browser trả về JSON đài, gồm VOV3; VOV3 phân giải thành HLS.
+- Các link thử nghiệm SomaFM, Radio Paradise và SmoothLounge trả về dữ liệu MP3.
+- Free Music Archive không được tích hợp vì API đã đóng và phát trực tiếp qua
+  hotlink bị cấm; xem [hướng dẫn cho nhà phát triển FMA](https://freemusicarchive.org/app-developers/).
+- Audius không cam kết 320 kbps, và không phải mọi bài đều phát/tải được.
