@@ -413,7 +413,7 @@ Internet công khai hoặc gửi thông tin đăng nhập quan trọng qua mạn
 cậy. Nếu cần HTTPS chắc chắn, hãy cài CA bundle hoặc chứng chỉ pin và bỏ
 `setInsecure()`.
 
-## thiết lập môi trường tự
+## thiết lập môi trường 
 
 `platformio.ini` dùng `qio_opi`, flash 16 MB, OPI PSRAM, USB CDC khi khởi động
 (`monitor_dtr = 0`, `monitor_rts = 0`) và bảng partition tùy chỉnh với hai slot
