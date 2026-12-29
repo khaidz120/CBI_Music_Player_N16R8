@@ -1,6 +1,6 @@
 # Music ESP32-S3 — CBI Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.2.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.3.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Firmware được chia thành
 bốn ứng dụng trên Home: **Music** (thư viện thẻ SD), **Radio** (các kênh nghe
 nhanh trên thiết bị), **YTMusic** (tìm kiếm trực tuyến và phát stream ngay trên
@@ -13,6 +13,26 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
+
+## Thay đổi từ v1.2.0 lên v1.3.0
+
+### Mở rộng tùy biến lyric 2D
+- **TFT Settings → Display → Lyric settings** mở rộng thành 16 mục cuộn bằng
+  Up/Down, Left/Right chỉnh giá trị, giữ Select quay lại.
+- **Web UI → Màn hình & lyric** bổ sung đầy đủ các control tương ứng, đồng bộ
+  qua `/api/state` và `/api/control`.
+- Tùy chọn mới:
+  - Phông chữ: Cơ bản / Mảnh / Đậm; Tỉ lệ chữ: 75% / 100% / 150%.
+  - 8 màu chữ; Chế độ màu: Một màu / Cầu vồng từng dòng / Cầu vồng chuyển động.
+  - Màu thứ hai (chuyển sắc): Tắt hoặc 8 màu, gradient ngang cho dòng đang hát.
+  - Hiệu ứng xuất hiện: Mờ dần / Pop / Bay lên / Rơi xuống / Trượt.
+  - Hiệu ứng biến mất: Mờ dần / Đi lên / Đi xuống / Thu nhỏ.
+  - Chuyển động khi hiện: Đứng yên / Sóng / Nảy / Trôi nổi / Đung đưa.
+  - Khoảng cách chữ & dòng: 80–140%; Giới hạn chữ mỗi dòng: 20–100 ký tự.
+  - CHỮ IN HOA (hỗ trợ tiếng Việt có dấu), bố cục, chạy chữ dài, offset.
+- **Loại bỏ các tùy chọn 3D không tương thích:** cỡ chữ 3D, khoảng cách 3D,
+  bối cảnh thế giới 3D và tab/hiệu ứng 3D.
+- Nâng phiên bản firmware và YTMusicServer lên `1.3.0`.
 
 ## Thay đổi từ v1.1.0 lên v1.2.0
 
@@ -264,7 +284,7 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
 - ESP32-S3 không hỗ trợ Bluetooth Classic A2DP. Cần dùng bộ truyền ngoài nếu
   muốn nghe qua tai nghe Bluetooth.
 
-## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.2.0)
+## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.3.0)
 
 Trang web offline duy nhất (`/`, lưu trong flash dưới dạng chuỗi `PROGMEM`
 `ADMIN_PAGE_HTML` trong `src/web_ui.h`; chỉ dùng CSS/JS/SVG inline, không CDN hay

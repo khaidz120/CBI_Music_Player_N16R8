@@ -36,7 +36,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.2.0";
+constexpr char firmwareVersion[] = "1.3.0";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";

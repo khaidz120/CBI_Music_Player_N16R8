@@ -59,7 +59,7 @@ class _TimeoutSession(requests.Session if requests else object):
         kwargs["timeout"] = (7, 12)
         return super().request(method, url, **kwargs)
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 DEFAULT_UDP_PORT = int(os.environ.get("UDP_PORT", "8766"))
