@@ -7,7 +7,7 @@ nhanh trên thiết bị), **YTMusic** (tìm kiếm trực tuyến và phát str
 thiết bị), và **Settings** (Wi-Fi, màn hình, lời bài hát, âm thanh, lưu trữ,
 thông tin thiết bị), cùng một trang điều khiển bằng trình duyệt ngay trên thiết bị.
 
-## YTMusicServer đi kèm
+## YTMusicServer 
 
 Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm trong
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
@@ -139,7 +139,7 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
   tên tệp dài UTF-8 và độ phủ đầy đủ chữ hoa/thường tiếng Việt của font
   `u8g2_font_unifont_t_vietnamese1`.
 
-## Hành vi firmware
+## firmware 
 
 - TFT dùng DMA qua FSPI/SPI2_HOST; SD dùng HSPI/SPI3_HOST. Quét đầu vào chạy
   trong một task FreeRTOS nhỏ và gửi sự kiện nút bấm về vòng lặp chính/UI. Nút
@@ -404,7 +404,7 @@ Upload, tải xuống và quét lại SD đều dừng phát local trước khi 
 Không ghi/quét lại SD trong khi một bài local đang mở. Phát radio stream qua
 Wi-Fi và không bị ảnh hưởng bởi thao tác SD local.
 
-## Ghi chú bảo mật
+## bảo mật
 
 Tất cả yêu cầu HTTPS hiện dùng `WiFiClientSecure::setInsecure()` nên chứng chỉ
 server không được xác thực. Đây là đánh đổi DIY/tiện lợi, chỉ phù hợp với mạng
@@ -413,7 +413,7 @@ Internet công khai hoặc gửi thông tin đăng nhập quan trọng qua mạn
 cậy. Nếu cần HTTPS chắc chắn, hãy cài CA bundle hoặc chứng chỉ pin và bỏ
 `setInsecure()`.
 
-## Flash và thiết lập
+## thiết lập flash 
 
 `platformio.ini` dùng `qio_opi`, flash 16 MB, OPI PSRAM, USB CDC khi khởi động
 (`monitor_dtr = 0`, `monitor_rts = 0`) và bảng partition tùy chỉnh với hai slot
