@@ -2,15 +2,19 @@
 #include <SPI.h>
 #include <SD.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <string.h>
+#include <strings.h>
 #include <math.h>
 #include <algorithm>
 #include <atomic>
+#include <vector>
+#include <memory>
 #include <time.h>
 #include <ArduinoJson.h>
 #include <qrcode.h>
@@ -18,6 +22,7 @@
 #include <Arduino_GFX_Library.h>
 #include <TJpg_Decoder.h>
 #include <Audio.h>
+#include "web_ui.h"
 
 namespace Pins {
 constexpr int tftSck = 12, tftMosi = 11, tftCs = 10, tftDc = 9, tftReset = 8, tftBl = 21;
@@ -32,6 +37,7 @@ constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
 constexpr char firmwareVersion[] = "1.1.0";
+constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
 SPIClass sdSpi(HSPI);
@@ -52,7 +58,71 @@ bool tftJpgOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap
 
 String tracks[maxTracks];
 uint8_t trackCount = 0, selected = 0, currentTrackIndex = 0;
+String currentTrackPath;   // actual file being played from SD (may be outside tracks[] window)
+String currentSourceUrl;   // stream URL for the active radio/remote source
+String currentSaveUrl;     // downloadable URL for the current remote source (when available)
+String currentLyricUrl;    // .lrc URL for the current remote source (when available)
+String currentCoverUrl;    // cover URL for the current YTMusic/remote track (when available)
+String currentLrcRaw;      // raw .lrc text for the current track/stream (for "save with lyrics")
+String ytmServerUrl = defaultYtmServerUrl; // configured YTMusicServer base URL (Web UI / fallback)
+String ytmPublicUrl;       // last Cloudflare public URL reported by YTMusicServer /api/status
+String ytmActiveBase;      // runtime server base URL currently connected (TFT + Web proxy)
+bool ytmView = false;
+enum YtmScreen : uint8_t { YTM_SCREEN_LOADING, YTM_SCREEN_RESULTS, YTM_SCREEN_KEYBOARD, YTM_SCREEN_SERVER_KEYBOARD };
+YtmScreen ytmScreen = YTM_SCREEN_RESULTS;
+constexpr uint8_t ytmTftLimit = 10;
+constexpr uint8_t ytmPageSize = ytmTftLimit;
+constexpr uint8_t ytmPageCacheSlots = 3;
+constexpr uint8_t maxYtmTracks = ytmPageSize * ytmPageCacheSlots;
+struct YtmTrack { String id, title, artist, album; uint32_t dur = 0; };
+struct YtmPage { bool valid = false; uint16_t page = 0; uint8_t count = 0; bool hasMore = false; uint32_t lastUsed = 0; YtmTrack tracks[ytmPageSize]; };
+YtmPage ytmPages[ytmPageCacheSlots];
+uint8_t ytmTrackCount = 0;
+uint16_t ytmTrackSelected = 0;
+uint16_t ytmCurrentPage = 0;
+bool ytmPageLoading = false;
+bool ytmPageLoadingUp = false;
+bool ytmAutoNextAfterLoad = false;
+bool ytmPlayingFromList = false;
+uint16_t ytmPlayingIndex = 0;
+String ytmPlayingBase;
+YtmTrack ytmPlayingTrack;
+uint8_t ytmPlayRetries = 0;
+String ytmQuery, ytmQueryInput, ytmServerInput, ytmStatusMsg;
+uint8_t ytmKeyRow = 0, ytmKeyCol = 0;
+uint32_t ytmRequestToken = 0;
+uint8_t ytmLastReqType = 1;
+String ytmLastReqQuery = "trending";
+bool ytmResultOk = false;
+uint32_t ytmLastAnim = 0;
+enum YtmReqType : uint8_t { YTM_REQ_FEED = 1, YTM_REQ_SEARCH = 2 };
+struct YtmRequest { uint8_t type = 0; uint32_t token = 0; uint8_t limit = ytmTftLimit; uint16_t page = 0; bool meta = true; String query, configuredUrl, activeBase, publicUrl; };
+struct YtmResult { uint32_t token = 0; bool ok = false; uint16_t page = 0; bool hasMore = false; String error, activeBase, publicUrl; uint8_t trackCount = 0; YtmTrack tracks[ytmPageSize]; };
+QueueHandle_t ytmRequestQueue = nullptr;
+QueueHandle_t ytmResultQueue = nullptr;
+uint32_t ytmRequestSeq = 0;
+std::atomic<uint32_t> ytmLatestToken{0};
+// TFT Now Playing cover: downloaded in a small worker task and kept in RAM
+// while the YTMusic track is playing so the UI never blocks on the network.
+struct YtmCoverRequest { uint32_t token = 0; String url; };
+struct YtmCoverResult { uint32_t token = 0; bool ok = false; String data; };
+QueueHandle_t ytmCoverRequestQueue = nullptr;
+QueueHandle_t ytmCoverResultQueue = nullptr;
+String ytmCoverJpeg;
+uint32_t ytmCoverTokenSeq = 0;
+std::atomic<uint32_t> ytmCoverLatestToken{0};
+constexpr uint8_t maxWebYtmJobs = 2;
+struct WebYtmJob { bool used = false, done = false, ok = false; uint32_t id = 0, requestToken = 0, createdAt = 0, doneAt = 0; String error, activeBase, publicUrl; uint8_t trackCount = 0; YtmTrack tracks[maxYtmTracks]; };
+WebYtmJob webYtmJobs[maxWebYtmJobs];
+uint32_t nextWebYtmJobId = 1;
+struct RecentSourcePick { String url, name; };
+constexpr uint8_t maxRecentSources = 6;
+RecentSourcePick recentSources[maxRecentSources];
+uint8_t recentSourceCount = 0;
 bool sdReady = false, isPlaying = false, paused = false, dirty = true;
+bool sdUserUnmounted = false, sdMountError = false;
+void sdLock();
+void sdUnlock();
 std::atomic<bool> downloadBusy{false}; // cross-core flag: web worker task <-> main loop
 volatile bool pendingLibraryRescan = false;
 uint32_t libraryVersion = 0;
@@ -125,12 +195,20 @@ bool parseNonNegIntArg(const String &raw, int &out) {
 String uploadTempPath;
 void scanTracks();
 void playTrack(uint8_t index);
-void playRadio(const String &url, const String &name);
+bool playSdFile(const String &path);
+void playRadio(const String &url, const String &name, const String &saveUrl = "");
+void requestStreamLyrics(const String &title, const String &artist, const String &lyricUrl = "");
+int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint32_t timeoutMs = 120000);
+void clearYtmCover();
+void requestYtmCover(const String &url);
+void ytmCancelRequest();
+void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &base, bool replay);
+void ytmHandleTrackEnded();
 void togglePause();
 void saveVolumePreference();
 void setVolumeLevel(int volume, bool persist = true);
 Audio audio;
-bool radioMode = false, metadataPending = false, audioEnded = false;
+bool radioMode = false, ytMusicMode = false, metadataPending = false, audioEnded = false;
 char streamTitleBuffer[160] = {0};
 char id3TitleBuffer[120] = {0}, id3ArtistBuffer[120] = {0};
 bool id3TitlePending = false, id3ArtistPending = false;
@@ -198,6 +276,21 @@ String sdPath(String path) {
   path.replace("\\", "/");
   if (!path.startsWith("/")) path = "/" + path;
   return path;
+}
+void rememberRecentSource(const String &url, const String &name) {
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+  int existing = -1;
+  for (uint8_t i = 0; i < recentSourceCount; ++i) {
+    if (recentSources[i].url == url) { existing = i; break; }
+  }
+  if (existing < 0) {
+    if (recentSourceCount < maxRecentSources) ++recentSourceCount;
+    for (int i = (int)recentSourceCount - 1; i > 0; --i) recentSources[i] = recentSources[i - 1];
+  } else {
+    for (int i = existing; i > 0; --i) recentSources[i] = recentSources[i - 1];
+  }
+  recentSources[0].url = url;
+  recentSources[0].name = name.length() ? name : String("Nguồn phát");
 }
 
 bool pressed(Button &b) {
@@ -282,14 +375,37 @@ void resetLocalLyricLookup() {
   localLyricSentArtist = "";
 }
 
+void clearYtmCover() {
+  ++ytmCoverTokenSeq;
+  ytmCoverLatestToken.store(ytmCoverTokenSeq);
+  ytmCoverJpeg = "";
+  currentCoverUrl = "";
+  if (ytmCoverRequestQueue) {
+    YtmCoverRequest *stale = nullptr;
+    while (xQueueReceive(ytmCoverRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+}
+
 void stopTrack() {
   audio.stopSong();
   isPlaying = false;
   paused = false;
   radioMode = false;
+  ytMusicMode = false;
+  ytmPlayingFromList = false;
+  ytmPageLoading = false;
+  ytmAutoNextAfterLoad = false;
+  ytmCancelRequest();
   nowTitle = ""; nowArtist = "";
   lyricCount = lyricIndex = 0;
   showLyrics = false;
+  currentTrackPath = "";
+  currentSourceUrl = "";
+  currentSaveUrl = "";
+  currentLyricUrl = "";
+  currentCoverUrl = "";
+  clearYtmCover();
+  currentLrcRaw = "";
   portENTER_CRITICAL(&metadataMux); audioEnded = false; portEXIT_CRITICAL(&metadataMux);
   nowPlayingView = false;
   resetLocalLyricLookup();
@@ -377,24 +493,29 @@ void loadLyrics(const String &track) {
   if (!sdReady || downloadBusy) return;
   String path = sdPath(track); int dot = path.lastIndexOf('.');
   if (dot >= 0) path = path.substring(0, dot);
-  File f = SD.open(path + ".lrc", FILE_READ);
-  if (!f) return;
-  size_t size = f.size();
-  if (size > 65536) size = 65536;
   String content;
-  if (size > 0) content.reserve(size + 1);
-  char buf[256];
-  size_t total = 0;
-  while (f.available() && total < 65536) {
-    size_t want = sizeof(buf);
-    if (want > 65536 - total) want = 65536 - total;
-    size_t n = f.readBytes(buf, want);
-    if (!n) break;
-    total += n;
-    content.concat(buf, n);
+  sdLock();
+  if (sdReady) {
+    File f = SD.open(path + ".lrc", FILE_READ);
+    if (f) {
+      size_t size = f.size();
+      if (size > 65536) size = 65536;
+      if (size > 0) content.reserve(size + 1);
+      char buf[256];
+      size_t total = 0;
+      while (f.available() && total < 65536) {
+        size_t want = sizeof(buf);
+        if (want > 65536 - total) want = 65536 - total;
+        size_t n = f.readBytes(buf, want);
+        if (!n) break;
+        total += n;
+        content.concat(buf, n);
+      }
+      f.close();
+    }
   }
-  f.close();
-  parseLyrics(content);
+  sdUnlock();
+  if (content.length()) parseLyrics(content);
 }
 
 void persistWifiList() {
@@ -647,17 +768,17 @@ void drawHome() {
   gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
   gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("CBI MUSIC PLAYER");
   gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40); gfx->print("Choose an app");
-  const char *labels[] = {"MUSIC", "RADIO", "SETTINGS"};
-  const char *sub[] = {"Play music on SD", "Radio presets", "Wi-Fi & lyrics"};
-  for (uint8_t i = 0; i < 3; ++i) {
-    int y = 56 + i * 62;
-    gfx->fillRoundRect(8, y, 154, 52, 10, i == homeSelected ? 0x2945 : uiPanel());
-    gfx->drawRoundRect(8, y, 154, 52, 10, i == homeSelected ? uiAccent() : 0x4208);
-    gfx->setTextColor(i == homeSelected ? 0xFFE0 : uiText()); gfx->setCursor(20, y + 21); gfx->print(labels[i]);
-    gfx->setTextColor(uiMuted()); gfx->setCursor(20, y + 40); gfx->print(utf8FitWidth(sub[i], 132));
+  const char *labels[] = {"MUSIC", "RADIO", "YTMUSIC", "SETTINGS"};
+  const char *sub[] = {"Play music on SD", "Radio presets", "Online search", "Wi-Fi & lyrics"};
+  for (uint8_t i = 0; i < 4; ++i) {
+    int y = 50 + i * 53;
+    gfx->fillRoundRect(8, y, 154, 46, 10, i == homeSelected ? 0x2945 : uiPanel());
+    gfx->drawRoundRect(8, y, 154, 46, 10, i == homeSelected ? uiAccent() : 0x4208);
+    gfx->setTextColor(i == homeSelected ? 0xFFE0 : uiText()); gfx->setCursor(20, y + 18); gfx->print(labels[i]);
+    gfx->setTextColor(uiMuted()); gfx->setCursor(20, y + 36); gfx->print(utf8FitWidth(sub[i], 132));
   }
-  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 262); gfx->print("UP/DN  SELECT: open");
-  gfx->setCursor(8, 286); gfx->print(WiFi.isConnected() ? "Wi-Fi connected" : "Wi-Fi not connected");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 272); gfx->print("UP/DN  SELECT: open");
+  gfx->setCursor(8, 296); gfx->print(WiFi.isConnected() ? "Wi-Fi connected" : "Wi-Fi not connected");
 }
 
 void drawStatusBar(bool lightBackground = false) {
@@ -919,22 +1040,6 @@ String simpleResultPage(const String &heading, const String &message) {
   return htmlPageStart() + "<h2>" + htmlEscape(heading) + "</h2><p>" + htmlEscape(message) +
          "</p><a href='/'>Back</a></body></html>";
 }
-String adminPage() {
-  return R"adminhtml(<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>music DIY by khaidz</title>
-<style>
-:root{color-scheme:dark;--bg:#080d19;--panel:#111b2d;--line:#26344a;--text:#edf3ff;--muted:#9eabc1;--blue:#4c9dff;--green:#44d49b}*{box-sizing:border-box}body{margin:0;background:linear-gradient(145deg,#0d1830,var(--bg) 45%);color:var(--text);font:15px system-ui, sans-serif}.wrap{max-width:900px;margin:auto;padding:18px}.top{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:4px 0 18px}.brand{font-weight:800;font-size:21px}.status{font-size:12px;color:var(--muted);text-align:right}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px}.card{background:rgba(17,27,45,.94);border:1px solid var(--line);border-radius:18px;padding:16px;box-shadow:0 12px 30px #0003}h2{font-size:17px;margin:0 0 12px}h3{font-size:14px;margin:18px 0 8px;color:#c9d7ef}.player{display:flex;align-items:center;gap:14px}.cover{width:92px;height:92px;object-fit:cover;border-radius:13px;background:#28344c}.now{min-width:0}.title{font-weight:700;overflow-wrap:anywhere}.artist,.muted{font-size:13px;color:var(--muted)}.controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}button,.btn{border:1px solid #34445d;border-radius:11px;background:#202d43;color:var(--text);padding:10px 13px;font:inherit;cursor:pointer}button.primary{background:var(--blue);border-color:var(--blue);color:#06152b;font-weight:700}button:active{transform:scale(.98)}input,select{background:#0b1322;border:1px solid #34445d;border-radius:10px;padding:10px;color:var(--text);font:inherit;max-width:100%}input[type=range]{padding:0;accent-color:var(--blue);width:100%}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}.row input:not([type=checkbox]):not([type=range]),.row select{flex:1;min-width:125px}.list{display:grid;gap:7px;max-height:280px;overflow:auto}.item{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#0c1525;border:1px solid var(--line);border-radius:11px;padding:9px}.item span{overflow-wrap:anywhere}.item button{padding:7px 10px;flex:none}.small{font-size:12px}.divider{height:1px;background:var(--line);margin:14px 0}.toggle{display:flex;align-items:center;gap:8px}.toggle input{accent-color:var(--blue)}details{margin-top:10px}form.inline{display:flex;gap:8px;flex-wrap:wrap}form.inline input{flex:1;min-width:130px}.toast{position:sticky;top:8px;background:#17263b;border:1px solid var(--line);padding:10px;border-radius:10px;display:none;margin-bottom:10px}a{color:#8fc2ff}@media(max-width:440px){.wrap{padding:12px}.player{align-items:flex-start}.cover{width:76px;height:76px}}
-</style><body><main class="wrap"><header class="top"><div><div class="brand">♫ music DIY by khaidz</div><div class="muted small">ESP32-S3 music player</div></div><div class="status" id="status">Đang đọc trạng thái…</div></header><div class="toast" id="toast"></div>
-<div class="grid"><section class="card"><h2>Đang phát</h2><div class="player"><img class="cover" id="coverImage" alt="" style="display:none" onload="this.style.display='block'" onerror="this.style.display='none'"><div class="now"><div class="title" id="title">Chưa phát nhạc</div><div class="artist" id="artist"></div><div class="muted small" id="playState"></div></div></div><div class="controls"><button onclick="cmd('previous')">⏮ Trước</button><button class="primary" id="playButton" onclick="cmd('toggle')">▶ Phát / tạm dừng</button><button onclick="cmd('next')">Sau ⏭</button><button onclick="cmd('stop')">Dừng</button><button id="muteButton" onclick="cmd('mute')">Tắt tiếng</button></div><div class="row"><label for="volume">Âm lượng</label><input id="volume" type="range" min="0" max="14" onchange="cmd('volume',{value:this.value})"></div></section>
-<section class="card"><h2>Thư viện thẻ SD</h2><div class="muted small" id="sdInfo"></div><div class="controls"><button onclick="cmd('rescan')">↻ Quét lại</button></div><div class="list" id="tracks"></div></section>
-<section class="card"><h2>Wi‑Fi</h2><div class="muted" id="wifiInfo"></div><h3>Mạng đã lưu</h3><div class="list" id="saved"></div><div class="row"><button onclick="scanWifi()">⌕ Quét mạng</button><button onclick="cmd('ap_on')">Bật hotspot máy nghe nhạc</button><button onclick="cmd('ap_off')">Tắt hotspot</button><a class="btn" href="/wifi-qr">QR hotspot</a></div><div class="list" id="scanResults"></div><h3>Kết nối thủ công</h3><form class="inline" onsubmit="connectWifi(event)"><input id="wifiSsid" name="ssid" placeholder="Tên Wi‑Fi (SSID)" required><input id="wifiPassword" name="password" type="password" placeholder="Mật khẩu"><button class="primary">Kết nối & khởi động lại</button></form><p class="muted small">Khi Wi‑Fi kết nối thành công, máy khởi động lại và tắt hotspot. Có thể bật hotspot lại tại đây hoặc từ nút bấm trên máy.</p></section>
-<section class="card"><h2>Màn hình & lyric</h2><div class="row"><label for="theme">Theme</label><select id="theme" onchange="cmd('theme',{value:this.value})"><option value="0">Midnight</option><option value="1">Light</option><option value="2">Ocean</option></select></div><div class="row"><label for="brightness">Độ sáng</label><input id="brightness" type="range" min="5" max="100" onchange="cmd('brightness',{value:this.value})"></div><label class="toggle"><input id="coverToggle" type="checkbox" onchange="cmd('cover',{value:this.checked?1:0})"> Hiện ảnh bìa</label><div class="divider"></div><label class="toggle"><input id="lyricsToggle" type="checkbox" onchange="cmd('lyrics',{value:this.checked?1:0})"> Lyric tự hiện sau 15 giây</label><div class="row"><label for="scale">Cỡ chữ</label><select id="scale" onchange="cmd('scale',{value:this.value})"><option value="1">Nhỏ</option><option value="2">Vừa</option><option value="3">Lớn</option></select><label for="align">Căn lề</label><select id="align" onchange="cmd('align',{value:this.value})"><option value="0">Trái</option><option value="1">Giữa</option></select></div><div class="row"><label for="lyrColor">Màu chữ</label><select id="lyrColor" onchange="cmd('lyrcolor',{value:this.value})"><option value="0">Trắng</option><option value="1">Vàng</option><option value="2">Xanh cyan</option><option value="3">Hồng</option></select><label for="layout">Bố cục</label><select id="layout" onchange="cmd('layout',{value:this.value})"><option value="0">5 dòng</option><option value="1">Dòng hiện tại</option></select></div><label class="toggle"><input id="scroll" type="checkbox" onchange="cmd('scroll',{value:this.checked?1:0})"> Chạy chữ dài</label><div class="row"><label for="offset">Lệch lyric (ms)</label><input id="offset" type="number" step="50" onchange="cmd('offset',{value:this.value})"></div><p class="muted small">Độ sáng cần BL màn hình nối GPIO21.</p></section>
-<section class="card"><h2>Tìm nhạc trực tuyến</h2><form class="inline" action="/audius"><input name="q" placeholder="Tìm Audius"><button>Tìm & phát</button></form><form class="inline" action="/radio"><input name="q" placeholder="Tìm radio"><button>Tìm đài</button></form><form class="inline" action="/catalog"><input name="q" placeholder="Tìm Internet Archive"><button>Tìm nhạc tải về</button></form><div class="controls"><a class="btn" href="/presets">Radio nhanh</a></div><h3>Phát URL stream</h3><form class="inline" onsubmit="playUrl(event)"><input name="name" placeholder="Tên stream" required><input name="url" type="url" placeholder="https://…/stream.mp3" required><button class="primary">Phát</button></form></section>
-<section class="card"><h2>Thẻ SD: tải lên / tải về</h2><form action="/upload" method="post" enctype="multipart/form-data"><div class="row"><input name="file" type="file" accept=".mp3,.wav,.flac,.m4a,.ogg,.lrc,.jpg,.jpeg" required><button class="primary">Tải lên</button></div></form><form class="inline" onsubmit="downloadUrl(event)"><input name="url" type="url" placeholder="HTTPS URL file nhạc" required><input name="name" placeholder="ten-bai.mp3" required><button>Tải vào SD</button></form></section></div>
-<footer class="muted small" style="text-align:center;padding:18px">music DIY by khaidz · Mạng nội bộ</footer></main>
-<script>
-const $=id=>document.getElementById(id);let busy=false,found=[],lastCover='',tracksSig='',savedSig='',tracksVersion=-1,tracksCount=-1,tracks=[];function toast(t){$('toast').textContent=t;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',3500)}async function post(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});if(!r.ok)throw Error(await r.text());return r}async function cmd(action,data={}){try{await post('/api/control',{action,...data});if(action==='wifi'||action==='saved_wifi')toast('Đang kết nối Wi‑Fi; máy sẽ tắt hotspot và khởi động lại khi kết nối thành công.');else if(action==='ap_off')toast('Đã tắt hotspot');else toast('Đã cập nhật');if(action==='ap_off')await new Promise(r=>setTimeout(r,400));await refresh(true)}catch(e){toast('Lỗi: '+e.message)}}function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function setVal(id,v){let el=$(id);if(el&&document.activeElement!==el)el.value=v}function setChk(id,v){let el=$(id);if(el&&document.activeElement!==el)el.checked=v}async function loadTracks(){try{let r=await fetch('/api/tracks');if(!r.ok)return;let d=await r.json();tracks=d.tracks||[];let tsig=tracks.map(t=>t.index+':'+t.name).join('\n');if(tsig!==tracksSig){tracksSig=tsig;let el=$('tracks'),top=el.scrollTop;el.innerHTML=tracks.map(t=>`<div class="item"><span>${esc(t.name)}</span><button onclick="cmd('play',{index:${t.index}})">Phát</button></div>`).join('')||'<div class="muted">Chưa có bài trong SD</div>';el.scrollTop=top}}catch(e){}}async function refresh(force=false){if(busy)return;busy=true;try{let s=await(await fetch('/api/state')).json();$('status').textContent=(s.wifiConnected?`Wi‑Fi ${s.rssi} dBm`:'Wi‑Fi chưa kết nối')+` · Pin ${s.batteryPercent}% · ${s.time}`;$('wifiInfo').textContent=`${s.wifiConnected?'Đang kết nối: '+s.ssid:'Chưa kết nối'} · Hotspot ${s.ap?'đang bật':'đang tắt'} (${s.apName})`;$('title').textContent=s.title||'Chưa phát nhạc';$('artist').textContent=s.artist||'';let cover=$('coverImage');if(!s.cover||s.radio||!s.sd||s.downloading){cover.style.display='none';cover.removeAttribute('src');lastCover=''}else{let coverKey=(s.libraryVersion??'')+'|'+(s.coverVersion??'')+'|'+(s.trackIndex??'')+'|'+(s.playing?1:0)+'|'+(s.title||'')+'|'+(s.artist||'');if(coverKey!==lastCover){lastCover=coverKey;cover.style.display='none';cover.src='/cover?t='+Date.now()}}$('playState').textContent=s.playing?(s.paused?'Đang tạm dừng':'Đang phát'):(s.radio?'Radio':'');$('playButton').textContent=s.paused?'▶ Tiếp tục':'⏸ Tạm dừng';$('muteButton').textContent=s.muted?'Bật tiếng':'Tắt tiếng';let vol=$('volume');vol.max=s.volumeMax;if(document.activeElement!==vol)vol.value=s.volume;$('sdInfo').textContent=`${s.sd?'Thẻ sẵn sàng':'Không thấy thẻ'} · ${s.trackCount} bài`;if(s.libraryVersion!==tracksVersion||s.trackCount!==tracksCount){tracksVersion=s.libraryVersion;tracksCount=s.trackCount;await loadTracks()}setVal('theme',s.theme);setVal('scale',s.scale);setVal('align',s.align);setVal('lyrColor',s.lyrColor);setVal('layout',s.layout);setVal('offset',s.offset);let br=$('brightness');if(document.activeElement!==br)br.value=s.brightness;setChk('coverToggle',s.cover);setChk('lyricsToggle',s.lyrics);setChk('scroll',s.scroll);let ssig=s.saved.map(w=>w.index+':'+w.ssid+(w.current?'*':'')).join('\n');if(ssig!==savedSig){savedSig=ssig;let el=$('saved'),top=el.scrollTop;el.innerHTML=s.saved.map(w=>`<div class="item"><span>${esc(w.ssid)}${w.current?' · đang dùng':''}</span><span><button onclick="cmd('saved_wifi',{index:${w.index}})">Kết nối</button> <button onclick="cmd('saved_wifi_delete',{index:${w.index}})">Xóa</button></span></div>`).join('')||'<div class="muted">Chưa lưu Wi‑Fi</div>';el.scrollTop=top}}catch(e){$('status').textContent='Mất kết nối trang quản trị'}finally{busy=false}}async function scanWifi(){try{$('scanResults').innerHTML='<div class="muted">Đang quét mạng…</div>';await fetch('/api/scan');let data=null;for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,400));let r=await fetch('/api/scan_results');if(r.status===202)continue;data=await r.json();break}found=data||[];$('scanResults').innerHTML=found.map((w,i)=>`<div class="item"><span>${esc(w.ssid)} · ${w.rssi} dBm${w.open?' · mở':' · có mật khẩu'}</span><button onclick="chooseWifi(${i})">Chọn</button></div>`).join('')||'<div class="muted">Không tìm thấy mạng</div>'}catch(e){toast('Quét mạng lỗi')}}function chooseWifi(i){let w=found[i];if(!w)return;$('wifiSsid').value=w.ssid;$('wifiPassword').value='';$('wifiPassword').focus();toast(w.open?'Mạng mở: bấm Kết nối':'Nhập mật khẩu rồi bấm Kết nối')}function connect(ssid,password){return cmd('wifi',{ssid,password})}function connectWifi(e){e.preventDefault();let f=new FormData(e.target);connect(f.get('ssid'),f.get('password'))}async function playUrl(e){e.preventDefault();let f=new FormData(e.target);try{await post('/api/control',{action:'url',url:f.get('url'),name:f.get('name')});toast('Đang phát stream');await refresh(true)}catch(x){toast(x.message)}}async function downloadUrl(e){e.preventDefault();let f=Object.fromEntries(new FormData(e.target));try{let r=await post('/api/download',f);let d=await r.json();toast('Đang tải file vào SD…');for(let i=0;i<240;i++){await new Promise(r=>setTimeout(r,1000));let jr=await fetch('/api/job?id='+d.id);let j=await jr.json().catch(()=>({}));if(j.state==='done'){toast(j.message||'Đã lưu vào SD');await refresh(true);return}if(j.state==='error'){toast('Lỗi: '+(j.message||'Tải thất bại'));return}}toast('Tải vẫn đang chạy, xem lại sau.')}catch(x){toast('Lỗi: '+x.message)}}refresh();setInterval(()=>refresh(false),3000);
-</script></body></html>)adminhtml";
-}
 // Validate one UTF-8 character starting at byte index i. Invalid/isolated
 // continuation bytes count as one byte so all helpers agree on offsets.
 size_t utf8CharBytes(const String &value, size_t i) {
@@ -1060,8 +1165,18 @@ constexpr int httpErrTooLarge = -2;
 constexpr int httpErrTimeout = -3;
 constexpr int httpErrWrite = -4;
 constexpr int httpErrRedirect = -5;
+constexpr int httpErrBlocked = -6;
+constexpr int httpErrCanceled = -7;
 
 using HttpWriteFn = bool (*)(void *ctx, const uint8_t *data, size_t len);
+struct HttpGetMeta {
+  String contentType;
+  int contentLength = -1;
+  bool chunked = false;
+  bool icy = false;
+};
+using HttpPrecheckFn = bool (*)(void *ctx, const HttpGetMeta &meta);
+std::atomic<bool> httpCancelRequested{false};
 
 struct HttpStringSink {
   String *out = nullptr;
@@ -1144,6 +1259,7 @@ String resolveRedirectUrl(const String &base, const String &location) {
 bool httpReadByte(NetworkClient *stream, uint8_t &out, uint32_t startedAt,
                   uint32_t ioTimeoutMs, uint32_t totalTimeoutMs, uint32_t &lastData) {
   for (;;) {
+    if (httpCancelRequested.load()) return false;
     if (millis() - startedAt > totalTimeoutMs) return false;
     int avail = stream->available();
     if (avail > 0) {
@@ -1164,6 +1280,7 @@ bool httpReadSome(NetworkClient *stream, uint8_t *dst, size_t want, size_t &got,
                   uint32_t &lastData) {
   got = 0;
   while (got < want) {
+    if (httpCancelRequested.load()) return false;
     if (millis() - startedAt > totalTimeoutMs) return false;
     size_t avail = stream->available();
     if (avail) {
@@ -1187,14 +1304,17 @@ int httpReadBody(NetworkClient *stream, int contentLength, bool chunked, uint32_
   totalOut = 0;
   if (!stream) return httpErrGeneric;
   if (!chunked && contentLength > 0 && (uint32_t)contentLength > maxBytes) return httpErrTooLarge;
-  uint8_t buf[1024];
+  struct HttpReadBuf { uint8_t *p; HttpReadBuf() : p((uint8_t *)malloc(4096)) {} ~HttpReadBuf() { if (p) free(p); } };
+  HttpReadBuf readBuf; uint8_t *buf = readBuf.p;
+  if (!buf) return httpErrGeneric;
   uint32_t lastData = millis();
   if (chunked) {
     for (;;) {
       String line;
       for (;;) {
         uint8_t b = 0;
-        if (!httpReadByte(stream, b, startedAt, ioTimeoutMs, totalTimeoutMs, lastData)) return httpErrTimeout;
+        if (!httpReadByte(stream, b, startedAt, ioTimeoutMs, totalTimeoutMs, lastData))
+          return httpCancelRequested.load() ? httpErrCanceled : httpErrTimeout;
         if (b == '\n') break;
         if (b != '\r' && line.length() < 64) line += char(b);
       }
@@ -1213,10 +1333,10 @@ int httpReadBody(NetworkClient *stream, int contentLength, bool chunked, uint32_
       if ((uint32_t)chunkLen > maxBytes || totalOut > maxBytes - (uint32_t)chunkLen) return httpErrTooLarge;
       uint32_t left = (uint32_t)chunkLen;
       while (left > 0) {
-        size_t want = left > sizeof(buf) ? sizeof(buf) : left;
+        size_t want = left > 4096 ? 4096 : left;
         size_t got = 0;
         if (!httpReadSome(stream, buf, want, got, startedAt, ioTimeoutMs, totalTimeoutMs, lastData))
-          return httpErrTimeout;
+          return httpCancelRequested.load() ? httpErrCanceled : httpErrTimeout;
         if (!sink || !sink(ctx, buf, got)) return httpErrWrite;
         totalOut += (uint32_t)got;
         left -= (uint32_t)got;
@@ -1231,7 +1351,7 @@ int httpReadBody(NetworkClient *stream, int contentLength, bool chunked, uint32_
   if (contentLength > 0) {
     uint32_t remaining = (uint32_t)contentLength;
     while (remaining > 0) {
-      size_t want = remaining > sizeof(buf) ? sizeof(buf) : remaining;
+      size_t want = remaining > 4096 ? 4096 : remaining;
       size_t got = 0;
       if (!httpReadSome(stream, buf, want, got, startedAt, ioTimeoutMs, totalTimeoutMs, lastData))
         return httpErrTimeout;
@@ -1245,10 +1365,11 @@ int httpReadBody(NetworkClient *stream, int contentLength, bool chunked, uint32_
   if (contentLength == 0) return 0;
   // Close-delimited body (no Content-Length, not chunked).
   for (;;) {
+    if (httpCancelRequested.load()) return httpErrCanceled;
     if (millis() - startedAt > totalTimeoutMs) return httpErrTimeout;
     size_t avail = stream->available();
     if (avail) {
-      size_t want = avail > sizeof(buf) ? sizeof(buf) : avail;
+      size_t want = avail > 4096 ? 4096 : avail;
       int n = stream->readBytes(buf, want);
       if (n <= 0) return httpErrGeneric;
       if (totalOut + (uint32_t)n > maxBytes) return httpErrTooLarge;
@@ -1267,7 +1388,8 @@ int httpReadBody(NetworkClient *stream, int contentLength, bool chunked, uint32_
 // bounded bytes/time and a sink callback (String or SD file).
 int httpGet(const String &url, HttpWriteFn sink, void *ctx, uint32_t maxBytes,
             uint32_t connectTimeoutMs, uint32_t ioTimeoutMs, uint32_t totalTimeoutMs,
-            String *redirectOut = nullptr) {
+            String *redirectOut = nullptr, HttpGetMeta *metaOut = nullptr,
+            HttpPrecheckFn precheck = nullptr, void *precheckCtx = nullptr) {
   String current = url;
   uint32_t startedAt = millis();
   for (uint8_t hop = 0; hop <= 5; ++hop) {
@@ -1287,8 +1409,8 @@ int httpGet(const String &url, HttpWriteFn sink, void *ctx, uint32_t maxBytes,
       begun = http.begin(plainClient, current);
     }
     if (!begun) return httpErrGeneric;
-    const char *collected[] = {"Location", "Transfer-Encoding"};
-    http.collectHeaders(collected, 2);
+    const char *collected[] = {"Location", "Transfer-Encoding", "Content-Type", "icy-name", "icy-br", "icy-metaint"};
+    http.collectHeaders(collected, 6);
     http.addHeader("User-Agent", String("CBI-MusicPlayer/") + firmwareVersion);
     int code = http.GET();
     if (code <= 0) { http.end(); return httpErrGeneric; }
@@ -1313,6 +1435,15 @@ int httpGet(const String &url, HttpWriteFn sink, void *ctx, uint32_t maxBytes,
     bool chunked = transferEncoding.indexOf("chunked") >= 0;
     int contentLength = http.getSize();
     if (chunked) contentLength = -1;
+    HttpGetMeta meta;
+    meta.contentType = http.header("Content-Type");
+    meta.contentLength = contentLength;
+    meta.chunked = chunked;
+    String icyHeader = http.header("icy-name"); icyHeader += http.header("icy-br"); icyHeader += http.header("icy-metaint");
+    String ctLower = meta.contentType; ctLower.toLowerCase();
+    meta.icy = icyHeader.length() > 0 || ctLower.indexOf("icy") >= 0;
+    if (metaOut) *metaOut = meta;
+    if (precheck && !precheck(precheckCtx, meta)) { http.end(); return httpErrBlocked; }
     NetworkClient *stream = http.getStreamPtr();
     uint32_t total = 0;
     int result = httpReadBody(stream, contentLength, chunked, maxBytes, startedAt,
@@ -1334,6 +1465,728 @@ String secureGet(const String &url, uint32_t maxBytes = 65536) {
   return body;
 }
 
+String ytmNormalizeUrl(String u) {
+  u.trim();
+  while (u.length() && u.endsWith("/")) u.remove(u.length() - 1);
+  if (!(u.startsWith("http://") || u.startsWith("https://")) || u.length() < 9 || u.length() > 180) return "";
+  return u;
+}
+
+bool ytmLooksIpv4Host(const String &host) {
+  int dots = 0, digits = 0, part = 0;
+  for (size_t i = 0; i < host.length(); ++i) {
+    char c = host[i];
+    if (c >= '0' && c <= '9') {
+      part = part * 10 + (c - '0');
+      if (++digits > 3 || part > 255) return false;
+    } else if (c == '.') {
+      if (!digits || dots >= 3) return false;
+      ++dots; digits = 0; part = 0;
+    } else return false;
+  }
+  return dots == 3 && digits > 0;
+}
+
+// Accepts a bare IP/host, IP:port, or full Cloudflare/LAN URL. Adds http://
+// (and :8765 for LAN/local hosts) or https:// for public domain links.
+String ytmNormalizeServerInput(String v) {
+  v.trim();
+  if (!v.length()) return "";
+  String lowerIn = v; lowerIn.toLowerCase();
+  bool hasScheme = lowerIn.startsWith("http://") || lowerIn.startsWith("https://");
+  if (!hasScheme) {
+    int slash = v.indexOf('/');
+    int colon = v.indexOf(':');
+    int end = v.length();
+    if (slash >= 0 && slash < end) end = slash;
+    if (colon >= 0 && colon < end) end = colon;
+    String host = v.substring(0, end);
+    if (!host.length()) return "";
+    String hostLower = host; hostLower.toLowerCase();
+    bool localHost = ytmLooksIpv4Host(host) || hostLower == "localhost" ||
+                     hostLower.endsWith(".local") || hostLower.indexOf('.') < 0;
+    v = String(localHost ? "http://" : "https://") + v;
+  } else {
+    int pe = v.indexOf("://");
+    String schemeLower = v.substring(0, pe); schemeLower.toLowerCase();
+    v = schemeLower + "://" + v.substring(pe + 3);
+  }
+  int protoEnd = v.indexOf("://");
+  if (protoEnd < 0) return "";
+  String scheme = v.substring(0, protoEnd); scheme.toLowerCase();
+  if (scheme != "http" && scheme != "https") return "";
+  String rest = v.substring(protoEnd + 3);
+  if (!rest.length()) return "";
+  int slash = rest.indexOf('/');
+  String authority = slash >= 0 ? rest.substring(0, slash) : rest;
+  String tail = slash >= 0 ? rest.substring(slash) : String("");
+  if (!authority.length()) return "";
+  int colon = authority.lastIndexOf(':');
+  bool hasPort = false;
+  String hostOnly = authority;
+  if (colon >= 0) {
+    String portStr = authority.substring(colon + 1);
+    if (!portStr.length()) return "";
+    for (size_t i = 0; i < portStr.length(); ++i) if (!isdigit((unsigned char)portStr[i])) return "";
+    long port = portStr.toInt();
+    if (port < 1 || port > 65535) return "";
+    hasPort = true;
+    hostOnly = authority.substring(0, colon);
+  }
+  if (!hostOnly.length()) return "";
+  String hostLower = hostOnly; hostLower.toLowerCase();
+  bool localHost = ytmLooksIpv4Host(hostOnly) || hostLower == "localhost" ||
+                   hostLower.endsWith(".local") || hostLower.indexOf('.') < 0;
+  if (scheme == "http" && hostLower.endsWith("trycloudflare.com")) scheme = "https";
+  if (scheme == "http" && !hasPort && localHost) authority = hostOnly + ":8765";
+  String out = scheme + "://" + authority + tail;
+  while (out.endsWith("/") && out.length() > scheme.length() + 3) out.remove(out.length() - 1);
+  if (out.length() > 180) return "";
+  return ytmNormalizeUrl(out);
+}
+
+String ytmHttpGetString(const String &url, uint32_t maxBytes, uint32_t connectMs,
+                        uint32_t ioMs, uint32_t totalMs, int &codeOut) {
+  codeOut = 0;
+  if (!WiFi.isConnected() || !url.length()) return "";
+  String body;
+  body.reserve(maxBytes < 8192 ? maxBytes : 8192);
+  HttpStringSink sink; sink.out = &body;
+  codeOut = httpGet(url, httpStringWrite, &sink, maxBytes, connectMs, ioMs, totalMs);
+  if (codeOut != HTTP_CODE_OK) return "";
+  return body;
+}
+
+void requestYtmCover(const String &urlIn) {
+  String url = ytmNormalizeUrl(urlIn);
+  ++ytmCoverTokenSeq;
+  ytmCoverLatestToken.store(ytmCoverTokenSeq);
+  ytmCoverJpeg = "";
+  currentCoverUrl = url;
+  if (ytmCoverRequestQueue) {
+    YtmCoverRequest *stale = nullptr;
+    while (xQueueReceive(ytmCoverRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+  if (!url.length() || !WiFi.isConnected() || !ytmCoverRequestQueue) return;
+  YtmCoverRequest *req = new YtmCoverRequest();
+  if (!req) return;
+  req->token = ytmCoverTokenSeq; req->url = url;
+  if (xQueueSend(ytmCoverRequestQueue, &req, 0) != pdTRUE) delete req;
+}
+
+void ytmCoverWorkerTask(void *parameter) {
+  (void)parameter;
+  for (;;) {
+    YtmCoverRequest *req = nullptr;
+    if (xQueueReceive(ytmCoverRequestQueue, &req, portMAX_DELAY) != pdTRUE || !req) continue;
+    if (ytmCoverLatestToken.load() == req->token) {
+      int code = 0;
+      String data = ytmHttpGetString(req->url, 65536, 5000, 8000, 15000, code);
+      bool isJpeg = data.length() >= 3 && (uint8_t)data[0] == 0xFF &&
+                    (uint8_t)data[1] == 0xD8 && (uint8_t)data[2] == 0xFF;
+      if (isJpeg) {
+        YtmCoverResult *res = new YtmCoverResult();
+        if (res) {
+          res->token = req->token; res->ok = true; res->data = data;
+          if (xQueueSend(ytmCoverResultQueue, &res, 0) != pdTRUE) delete res;
+        }
+      }
+    }
+    delete req;
+  }
+}
+
+void processYtmCoverResults() {
+  if (!ytmCoverResultQueue) return;
+  YtmCoverResult *res = nullptr;
+  while (xQueueReceive(ytmCoverResultQueue, &res, 0) == pdTRUE && res) {
+    if (res->ok && res->token == ytmCoverLatestToken.load() && res->data.length() >= 3) {
+      ytmCoverJpeg = res->data;
+      ++coverVersion;
+      dirty = true;
+    }
+    delete res;
+  }
+}
+
+String ytmDiscoverLocalServer() {
+  if (!WiFi.isConnected()) return "";
+  WiFiUDP udp;
+  if (!udp.begin(8766)) return "";
+  IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask(), bcast;
+  for (int i = 0; i < 4; ++i) bcast[i] = (ip[i] & mask[i]) | (~mask[i] & 0xFF);
+  const uint8_t req[] = {'Y', 'T', 'M', 'U', 'S', 'R', 'V', '?'};
+  auto sendProbe = [&](IPAddress target) {
+    if (udp.beginPacket(target, 8766)) { udp.write(req, sizeof(req)); udp.endPacket(); }
+  };
+  sendProbe(IPAddress(255, 255, 255, 255));
+  if (bcast != IPAddress(255, 255, 255, 255)) sendProbe(bcast);
+  String found;
+  uint32_t started = millis();
+  while (millis() - started < 700) {
+    int sz = udp.parsePacket();
+    if (sz > 0) {
+      char buf[48]; int n = udp.read(buf, sizeof(buf) - 1);
+      if (n < 0) n = 0;
+      buf[n] = 0;
+      String reply(buf); reply.trim();
+      if (reply.startsWith("YTMUSRV ") || reply.startsWith("YTSRV ")) {
+        int sp = reply.indexOf(' ');
+        int port = sp >= 0 ? reply.substring(sp + 1).toInt() : 8765;
+        if (port <= 0 || port > 65535) port = 8765;
+        IPAddress rip = udp.remoteIP();
+        if (rip[0] || rip[1] || rip[2] || rip[3]) {
+          found = "http://" + rip.toString() + ":" + String(port);
+          break;
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+  udp.stop();
+  return found;
+}
+
+YtmPage *ytmFindPage(uint16_t page, bool touch = true) {
+  for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+    if (ytmPages[i].valid && ytmPages[i].page == page) {
+      if (touch) ytmPages[i].lastUsed = millis();
+      return &ytmPages[i];
+    }
+  }
+  return nullptr;
+}
+
+void ytmClearPages() {
+  for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+    ytmPages[i].valid = false;
+    ytmPages[i].page = 0;
+    ytmPages[i].count = 0;
+    ytmPages[i].hasMore = false;
+    ytmPages[i].lastUsed = 0;
+    for (uint8_t j = 0; j < ytmPageSize; ++j) ytmPages[i].tracks[j] = YtmTrack();
+  }
+  ytmTrackCount = 0;
+  ytmTrackSelected = 0;
+  ytmCurrentPage = 0;
+}
+
+void ytmRefreshLoadedCount() {
+  uint8_t total = 0;
+  for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+    if (ytmPages[i].valid) total += ytmPages[i].count;
+  }
+  if (total > maxYtmTracks) total = maxYtmTracks;
+  ytmTrackCount = total;
+}
+
+YtmPage *ytmAllocPage(uint16_t page) {
+  YtmPage *existing = ytmFindPage(page, true);
+  if (existing) return existing;
+  int slot = -1;
+  for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+    if (!ytmPages[i].valid) { slot = (int)i; break; }
+  }
+  if (slot < 0) {
+    // Keep the 3 pages closest to the page currently being loaded; evict the
+    // farthest page so memory never grows beyond 3 pages (30 tracks).
+    uint32_t farthest = 0;
+    slot = 0;
+    for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+      uint32_t dist = ytmPages[i].page > page ? (uint32_t)(ytmPages[i].page - page)
+                                               : (uint32_t)(page - ytmPages[i].page);
+      uint32_t score = dist * 100000UL + ytmPages[i].lastUsed;
+      if (i == 0 || score > farthest) { farthest = score; slot = (int)i; }
+    }
+  }
+  YtmPage &p = ytmPages[slot];
+  p.valid = false; p.page = 0; p.count = 0; p.hasMore = false; p.lastUsed = 0;
+  for (uint8_t j = 0; j < ytmPageSize; ++j) p.tracks[j] = YtmTrack();
+  return &p;
+}
+
+YtmPage *ytmStorePage(uint16_t page, const YtmTrack *src, uint8_t count, bool hasMore) {
+  YtmPage *p = ytmAllocPage(page);
+  if (!p) return nullptr;
+  if (count > ytmPageSize) count = ytmPageSize;
+  p->valid = true;
+  p->page = page;
+  p->count = count;
+  p->hasMore = hasMore;
+  p->lastUsed = millis();
+  for (uint8_t i = 0; i < ytmPageSize; ++i) {
+    if (i < count) p->tracks[i] = src[i]; else p->tracks[i] = YtmTrack();
+  }
+  ytmRefreshLoadedCount();
+  return p;
+}
+
+bool ytmGetTrackByGlobal(uint16_t idx, YtmTrack &out) {
+  uint16_t page = idx / ytmPageSize;
+  uint8_t off = (uint8_t)(idx % ytmPageSize);
+  YtmPage *p = ytmFindPage(page, false);
+  if (!p || off >= p->count) return false;
+  out = p->tracks[off];
+  return true;
+}
+
+uint8_t ytmCollectIndices(uint16_t *out, uint8_t maxOut) {
+  uint16_t pageNums[ytmPageCacheSlots];
+  uint8_t pc = 0;
+  for (uint8_t i = 0; i < ytmPageCacheSlots; ++i) {
+    if (ytmPages[i].valid) pageNums[pc++] = ytmPages[i].page;
+  }
+  for (uint8_t i = 1; i < pc; ++i) {
+    uint16_t v = pageNums[i]; int j = (int)i - 1;
+    while (j >= 0 && pageNums[j] > v) { pageNums[j + 1] = pageNums[j]; --j; }
+    pageNums[j + 1] = v;
+  }
+  uint8_t n = 0;
+  for (uint8_t pi = 0; pi < pc; ++pi) {
+    YtmPage *p = ytmFindPage(pageNums[pi], false);
+    if (!p) continue;
+    for (uint8_t j = 0; j < p->count && n < maxOut; ++j) {
+      out[n++] = (uint16_t)(p->page * ytmPageSize + j);
+    }
+  }
+  return n;
+}
+
+void ytmRequestPage(uint16_t page, bool goingUp) {
+  if (ytmPageLoading || page > 6500) return;
+  YtmPage *cached = ytmFindPage(page, false);
+  if (cached) {
+    if (goingUp && cached->count) ytmTrackSelected = (uint16_t)(page * ytmPageSize + cached->count - 1);
+    dirty = true;
+    return;
+  }
+  if (!WiFi.isConnected()) { showUiNotice("Wi-Fi not connected"); return; }
+  if (!ytmRequestQueue) return;
+  ytmPageLoading = true;
+  ytmPageLoadingUp = goingUp;
+  ++ytmRequestSeq;
+  ytmRequestToken = ytmRequestSeq;
+  ytmLatestToken.store(ytmRequestToken);
+  YtmRequest *stale = nullptr;
+  while (xQueueReceive(ytmRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  YtmRequest *req = new YtmRequest();
+  if (!req) { ytmPageLoading = false; showUiNotice("Out of memory"); return; }
+  req->type = ytmLastReqType; req->token = ytmRequestToken; req->limit = ytmTftLimit;
+  req->page = page; req->meta = true; req->query = ytmLastReqQuery;
+  req->configuredUrl = ytmServerUrl; req->activeBase = ytmActiveBase; req->publicUrl = ytmPublicUrl;
+  if (xQueueSend(ytmRequestQueue, &req, 0) != pdTRUE) {
+    delete req; ytmPageLoading = false; showUiNotice("Search worker is busy");
+  }
+  dirty = true;
+}
+
+void ytmProcessApiRequest(YtmRequest *req, YtmResult *res) {
+  res->token = req->token;
+  res->page = req->page;
+  const uint8_t maxCandidates = 6;
+  String candidates[maxCandidates];
+  uint8_t candCount = 0;
+  auto addCandidate = [&](String u) {
+    u = ytmNormalizeUrl(u);
+    if (!u.length()) return;
+    for (uint8_t i = 0; i < candCount; ++i) if (candidates[i] == u) return;
+    if (candCount < maxCandidates) candidates[candCount++] = u;
+  };
+  String configured = ytmNormalizeUrl(req->configuredUrl);
+  if (configured.length() && configured != String(defaultYtmServerUrl)) addCandidate(configured);
+  addCandidate(ytmDiscoverLocalServer());
+  addCandidate(req->activeBase);
+  addCandidate(configured);
+  addCandidate(req->publicUrl);
+  addCandidate(String(defaultYtmServerUrl));
+
+  String lastError = "Cannot connect to YTMusicServer.";
+  for (uint8_t ci = 0; ci < candCount; ++ci) {
+    if (ytmLatestToken.load() != req->token) {
+      res->ok = false; res->error = "Canceled."; return;
+    }
+    String base = candidates[ci];
+    int statusCode = 0;
+    String statusBody = ytmHttpGetString(base + "/api/status", 4096, 4000, 4000, 7000, statusCode);
+    if (!statusBody.length()) {
+      lastError = statusCode > 0 ? ("Server HTTP " + String(statusCode)) : "Cannot connect to server.";
+      continue;
+    }
+    JsonDocument statusDoc;
+    if (deserializeJson(statusDoc, statusBody) || !statusDoc.is<JsonObject>() || !(statusDoc["ok"] | false)) {
+      lastError = "Invalid server status.";
+      continue;
+    }
+    String localUrl = ytmNormalizeUrl(String(statusDoc["localUrl"] | ""));
+    String publicUrl = ytmNormalizeUrl(String(statusDoc["publicUrl"] | ""));
+    if (publicUrl.length()) res->publicUrl = publicUrl;
+    res->activeBase = base;
+    if (ytmLatestToken.load() != req->token) {
+      res->ok = false; res->error = "Canceled."; return;
+    }
+
+    uint8_t lim = req->limit ? req->limit : ytmTftLimit;
+    if (lim > ytmPageSize) lim = ytmPageSize;
+    String pageArgs = "&limit=" + String(lim) + "&page=" + String(req->page) + "&meta=1";
+    String path;
+    if (req->type == YTM_REQ_SEARCH) {
+      String q = req->query; q.trim();
+      if (!q.length()) { res->ok = false; res->error = "Empty search."; return; }
+      path = "/api/search?q=" + urlEncode(q) + pageArgs;
+    } else {
+      String tab = req->query; tab.trim(); tab.toLowerCase();
+      if (!tab.length()) tab = "trending";
+      path = "/api/feed?tab=" + urlEncode(tab) + pageArgs;
+    }
+    int apiCode = 0;
+    String body = ytmHttpGetString(base + path, 65536, 6000, 10000, 30000, apiCode);
+    if (!body.length()) {
+      lastError = apiCode > 0 ? ("YTMusicServer HTTP " + String(apiCode)) : "Server did not respond.";
+      continue;
+    }
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, body);
+    if (err) {
+      lastError = "Invalid server response.";
+      continue;
+    }
+    JsonArray arr;
+    bool hasMeta = false;
+    if (doc.is<JsonObject>()) {
+      arr = doc["items"].as<JsonArray>();
+      res->page = (uint16_t)(doc["page"] | req->page);
+      res->hasMore = doc["hasMore"] | false;
+      hasMeta = true;
+    } else if (doc.is<JsonArray>()) {
+      arr = doc.as<JsonArray>();
+      res->page = req->page;
+      res->hasMore = false;
+    }
+    if (!hasMeta && arr.isNull()) { lastError = "Invalid server response."; continue; }
+    uint8_t n = 0;
+    for (JsonObject obj : arr) {
+      if (n >= ytmPageSize) break;
+      String id = obj["id"] | "";
+      id.trim();
+      if (!id.length() || id.length() > 24) continue;
+      YtmTrack &t = res->tracks[n];
+      t.id = id;
+      t.title = utf8TruncateBytes(String(obj["title"] | ""), 150);
+      t.artist = utf8TruncateBytes(String(obj["artist"] | ""), 100);
+      t.album = utf8TruncateBytes(String(obj["album"] | ""), 100);
+      t.dur = (uint32_t)(obj["dur"] | 0);
+      ++n;
+    }
+    if (!hasMeta) res->hasMore = n >= lim;
+    res->trackCount = n;
+    res->ok = true;
+    res->error = "";
+    return;
+  }
+  res->ok = false;
+  res->error = lastError;
+}
+
+void ytmWorkerTask(void *parameter) {
+  (void)parameter;
+  for (;;) {
+    YtmRequest *req = nullptr;
+    if (xQueueReceive(ytmRequestQueue, &req, portMAX_DELAY) != pdTRUE || !req) continue;
+    YtmResult *res = new YtmResult();
+    if (res) {
+      ytmProcessApiRequest(req, res);
+      if (xQueueSend(ytmResultQueue, &res, 0) != pdTRUE) delete res;
+    }
+    delete req;
+  }
+}
+
+void ytmPersistState() {
+  prefs.begin("cbi-player", false);
+  prefs.putString("ytmActive", ytmActiveBase);
+  prefs.putString("ytmPublic", ytmPublicUrl);
+  prefs.end();
+}
+
+void ytmStartRequest(uint8_t type, const String &query) {
+  ytmLastReqType = type; ytmLastReqQuery = query;
+  ytmResultOk = false;
+  ytmPageLoading = false;
+  ytmAutoNextAfterLoad = false;
+  ytmClearPages();
+  ++ytmRequestSeq;
+  ytmRequestToken = ytmRequestSeq;
+  ytmLatestToken.store(ytmRequestToken);
+  if (ytmRequestQueue) {
+    YtmRequest *stale = nullptr;
+    while (xQueueReceive(ytmRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+  ytmStatusMsg = "Connecting to YTMusicServer...";
+  if (!WiFi.isConnected()) {
+    ytmStatusMsg = "Wi-Fi not connected.";
+    ytmTrackCount = 0; ytmTrackSelected = 0;
+    ytmScreen = YTM_SCREEN_RESULTS; dirty = true; return;
+  }
+  YtmRequest *req = new YtmRequest();
+  if (!req) {
+    ytmStatusMsg = "Out of memory."; ytmScreen = YTM_SCREEN_RESULTS; dirty = true; return;
+  }
+  req->type = type; req->token = ytmRequestToken; req->limit = ytmTftLimit;
+  req->page = 0; req->meta = true;
+  req->query = query; req->configuredUrl = ytmServerUrl;
+  req->activeBase = ytmActiveBase; req->publicUrl = ytmPublicUrl;
+  if (!ytmRequestQueue || xQueueSend(ytmRequestQueue, &req, 0) != pdTRUE) {
+    delete req;
+    ytmStatusMsg = "Search worker is busy."; ytmScreen = YTM_SCREEN_RESULTS; dirty = true; return;
+  }
+  ytmScreen = YTM_SCREEN_LOADING;
+  dirty = true;
+}
+
+void ytmOpenView() {
+  ytmView = true; homeView = false; settingsView = false; radioMenuView = false;
+  nowPlayingView = false; showLyrics = false;
+  ytmQuery = ""; ytmQueryInput = "";
+  ytmTrackCount = 0; ytmTrackSelected = 0;
+  ytmResultOk = false; ytmStatusMsg = "";
+  ytmScreen = YTM_SCREEN_LOADING;
+  ytmStartRequest(YTM_REQ_FEED, "trending");
+}
+
+void ytmOpenKeyboard() {
+  ytmScreen = YTM_SCREEN_KEYBOARD;
+  ytmQueryInput = ytmQuery;
+  ytmKeyRow = 0; ytmKeyCol = 0;
+  dirty = true;
+}
+
+void ytmCancelRequest() {
+  ++ytmRequestToken;
+  ytmLatestToken.store(ytmRequestToken);
+  ytmPageLoading = false;
+  if (ytmRequestQueue) {
+    YtmRequest *stale = nullptr;
+    while (xQueueReceive(ytmRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+}
+
+void ytmOpenServerKeyboard() {
+  ytmServerInput = ytmServerUrl;
+  ytmServerInput.trim();
+  ytmScreen = YTM_SCREEN_SERVER_KEYBOARD;
+  ytmKeyRow = 0; ytmKeyCol = 0;
+  dirty = true;
+}
+
+void ytmKeyboardKey() {
+  String row = keyboardRows[ytmKeyRow];
+  if (ytmKeyRow == 6) {
+    uint8_t token = 0;
+    for (uint8_t t = 0; t < keyboardCmdCount; ++t) if (ytmKeyCol == keyboardCmdStarts[t]) token = t;
+    if (token == 0) {
+      if (ytmQueryInput.length()) {
+        size_t cut = ytmQueryInput.length() - 1;
+        while (cut > 0 && ((uint8_t)ytmQueryInput[cut] & 0xC0) == 0x80) --cut;
+        ytmQueryInput.remove(cut);
+      }
+    } else if (token == 1) {
+      if (ytmQueryInput.length() < 80) ytmQueryInput += ' ';
+    } else if (token == 2) {
+      ytmKeyCol = keyboardCmdStarts[3];
+    } else {
+      String q = ytmQueryInput; q.trim();
+      if (!q.length()) { showUiNotice("Enter a search query"); return; }
+      if (!WiFi.isConnected()) { showUiNotice("Wi-Fi not connected"); return; }
+      ytmQuery = q;
+      ytmStartRequest(YTM_REQ_SEARCH, ytmQuery);
+    }
+    return;
+  }
+  if (ytmKeyCol >= row.length()) ytmKeyCol = row.length() - 1;
+  if (ytmQueryInput.length() < 80) ytmQueryInput += row[ytmKeyCol];
+}
+
+void ytmServerKeyboardKey() {
+  String row = keyboardRows[ytmKeyRow];
+  if (ytmKeyRow == 6) {
+    uint8_t token = 0;
+    for (uint8_t t = 0; t < keyboardCmdCount; ++t) if (ytmKeyCol == keyboardCmdStarts[t]) token = t;
+    if (token == 0) {
+      if (ytmServerInput.length()) {
+        size_t cut = ytmServerInput.length() - 1;
+        while (cut > 0 && ((uint8_t)ytmServerInput[cut] & 0xC0) == 0x80) --cut;
+        ytmServerInput.remove(cut);
+      }
+    } else if (token == 1) {
+      ytmServerInput = "";
+    } else if (token == 2) {
+      if (ytmServerInput.length() < 150) ytmServerInput += '.';
+    } else {
+      String normalized = ytmNormalizeServerInput(ytmServerInput);
+      if (!normalized.length()) { showUiNotice("Invalid IP or link"); return; }
+      ytmServerUrl = normalized;
+      prefs.begin("cbi-player", false); prefs.putString("ytmServer", ytmServerUrl); prefs.end();
+      ytmQuery = ""; ytmQueryInput = "";
+      ytmTrackCount = 0; ytmTrackSelected = 0; ytmResultOk = false; ytmStatusMsg = "";
+      ytmScreen = YTM_SCREEN_LOADING;
+      ytmStartRequest(YTM_REQ_FEED, "trending");
+      showUiNotice("Saved, connecting...");
+    }
+    return;
+  }
+  if (ytmKeyCol >= row.length()) ytmKeyCol = row.length() - 1;
+  if (ytmServerInput.length() < 150) ytmServerInput += row[ytmKeyCol];
+}
+
+void processYtmResults() {
+  if (!ytmResultQueue) return;
+  YtmResult *res = nullptr;
+  while (xQueueReceive(ytmResultQueue, &res, 0) == pdTRUE && res) {
+    if (res->token != ytmRequestToken) { delete res; continue; }
+    bool wasPageLoad = ytmPageLoading;
+    bool shouldAutoNext = !ytmView && ytmAutoNextAfterLoad;
+    if (!ytmView && !shouldAutoNext) { delete res; continue; }
+    bool changed = false;
+    if (res->activeBase.length() && res->activeBase != ytmActiveBase) {
+      ytmActiveBase = res->activeBase; changed = true;
+    }
+    if (res->publicUrl.length()) {
+      if (res->publicUrl != ytmPublicUrl) { ytmPublicUrl = res->publicUrl; changed = true; }
+    } else if (ytmPublicUrl.length()) {
+      ytmPublicUrl = ""; changed = true;
+    }
+    if (changed) ytmPersistState();
+
+    if (res->ok) {
+      if (!wasPageLoad && ytmView) {
+        ytmTrackSelected = 0;
+      }
+      YtmPage *stored = ytmStorePage(res->page, res->tracks, res->trackCount, res->hasMore);
+      if (res->trackCount == 0 && res->page > 0 && !res->hasMore) {
+        // Empty tail page: remember that the previous page is the last one.
+        YtmPage *prev = ytmFindPage((uint16_t)(res->page - 1), false);
+        if (prev) prev->hasMore = false;
+      }
+      if (wasPageLoad) {
+        ytmPageLoading = false;
+        if (ytmView && ytmPageLoadingUp) {
+          if (stored && stored->count) {
+            ytmTrackSelected = (uint16_t)(res->page * ytmPageSize + stored->count - 1);
+          } else {
+            ytmPageLoadingUp = false;
+          }
+        }
+      } else {
+        ytmResultOk = true;
+        ytmStatusMsg = ytmLastReqType == YTM_REQ_SEARCH ? ("Search: " + ytmLastReqQuery) : "Trending";
+        if (ytmView) ytmScreen = YTM_SCREEN_RESULTS;
+      }
+      if (shouldAutoNext) {
+        ytmAutoNextAfterLoad = false;
+        uint16_t nextIdx = (uint16_t)(ytmPlayingIndex + 1);
+        YtmTrack nextTrack;
+        if (ytmGetTrackByGlobal(nextIdx, nextTrack)) {
+          String base = ytmNormalizeUrl(ytmActiveBase.length() ? ytmActiveBase : ytmServerUrl);
+          playYtmTrack(nextTrack, nextIdx, base, false);
+        } else {
+          stopTrack();
+        }
+      }
+    } else {
+      if (wasPageLoad) {
+        ytmPageLoading = false;
+        ytmAutoNextAfterLoad = false;
+        if (ytmView) showUiNotice("Load page failed");
+        else if (shouldAutoNext) stopTrack();
+      } else if (ytmView) {
+        ytmClearPages();
+        ytmResultOk = false;
+        ytmStatusMsg = res->error.length() ? res->error : "Cannot connect to YTMusicServer.";
+        ytmScreen = YTM_SCREEN_RESULTS;
+      }
+    }
+    dirty = true;
+    delete res;
+  }
+}
+
+void ytmPlaySelected() {
+  if (!ytmTrackCount) return;
+  if (!WiFi.isConnected()) { showUiNotice("Wi-Fi not connected"); return; }
+  String base = ytmNormalizeUrl(ytmActiveBase.length() ? ytmActiveBase : ytmServerUrl);
+  if (!base.length()) { showUiNotice("Server not connected"); return; }
+  YtmTrack t;
+  if (!ytmGetTrackByGlobal(ytmTrackSelected, t)) { showUiNotice("Track not loaded"); return; }
+  playYtmTrack(t, ytmTrackSelected, base, false);
+}
+
+void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn, bool replay) {
+  String base = ytmNormalizeUrl(baseIn);
+  if (!base.length()) { showUiNotice("Server not connected"); return; }
+  String streamUrl = base + "/stream/" + t.id + ".mp3?t=0";
+  String saveUrl = base + "/download/" + t.id + ".mp3";
+  String lyricUrl = base + "/lyrics/" + t.id + ".lrc";
+  ytmView = false; homeView = false; settingsView = false; radioMenuView = false;
+  playRadio(streamUrl, t.title, saveUrl);
+  if (!isPlaying) {
+    if (!replay) ytmView = true;
+    showUiNotice("Could not play track");
+    dirty = true;
+    return;
+  }
+  currentLyricUrl = lyricUrl;
+  nowArtist = t.artist;
+  ytMusicMode = true;
+  ytmPlayingFromList = true;
+  ytmPlayingIndex = globalIndex;
+  ytmPlayingBase = base;
+  ytmPlayingTrack = t;
+  ytmTrackSelected = globalIndex;
+  ytmPageLoading = false;
+  ytmAutoNextAfterLoad = false;
+  if (!replay) ytmPlayRetries = 0;
+  requestYtmCover(base + "/cover/" + t.id + ".jpg?size=256");
+  if (lyricsEnabled) requestStreamLyrics(nowTitle, nowArtist, lyricUrl);
+  dirty = true;
+}
+
+void ytmHandleTrackEnded() {
+  if (!ytmPlayingFromList || !ytMusicMode) { stopTrack(); dirty = true; return; }
+  uint32_t dur = ytmPlayingTrack.dur;
+  uint32_t pos = audio.getAudioCurrentTime();
+  uint32_t wall = totalPausedMs < millis() - trackStartedAt
+                  ? (millis() - trackStartedAt - totalPausedMs) / 1000 : 0;
+  uint32_t played = pos > 0 ? pos : wall;
+  bool premature = dur > 25 && played + 15 < dur;
+  if (premature && ytmPlayRetries < 2) {
+    // Stream stopped around the middle: reload the same track from 0s.
+    ++ytmPlayRetries;
+    YtmTrack t = ytmPlayingTrack;
+    uint16_t idx = ytmPlayingIndex;
+    String base = ytmPlayingBase;
+    playYtmTrack(t, idx, base, true);
+    return;
+  }
+  ytmPlayRetries = 0;
+  uint16_t nextIdx = (uint16_t)(ytmPlayingIndex + 1);
+  YtmTrack nextTrack;
+  if (ytmGetTrackByGlobal(nextIdx, nextTrack)) {
+    String base = ytmNormalizeUrl(ytmActiveBase.length() ? ytmActiveBase : ytmPlayingBase);
+    playYtmTrack(nextTrack, nextIdx, base, false);
+    return;
+  }
+  uint16_t page = ytmPlayingIndex / ytmPageSize;
+  YtmPage *p = ytmFindPage(page, false);
+  if (p && p->hasMore) {
+    ytmAutoNextAfterLoad = true;
+    ytmRequestPage((uint16_t)(page + 1), false);
+    if (!ytmPageLoading) ytmAutoNextAfterLoad = false;
+    return;
+  }
+  stopTrack();
+  dirty = true;
+}
+
 String lookupLyricsOnline(const String &titleIn, const String &artistIn) {
   if (!WiFi.isConnected() || !titleIn.length()) return "";
   String artist = artistIn, title = titleIn;
@@ -1351,7 +2204,7 @@ String lookupLyricsOnline(const String &titleIn, const String &artistIn) {
   return lrc;
 }
 
-struct LyricRequest { bool stream = false; String track, title, artist; };
+struct LyricRequest { bool stream = false; String track, title, artist, lyricUrl; };
 struct LyricResult { bool ok = false; bool stream = false; String track, title, artist, lrc; };
 QueueHandle_t lyricRequestQueue = nullptr;
 QueueHandle_t lyricResultQueue = nullptr;
@@ -1365,7 +2218,12 @@ void lyricWorkerTask(void *parameter) {
   for (;;) {
     LyricRequest *req = nullptr;
     if (xQueueReceive(lyricRequestQueue, &req, portMAX_DELAY) != pdTRUE || !req) continue;
-    String lrc = lookupLyricsOnline(req->title, req->artist);
+    String lrc;
+    if (req->lyricUrl.length()) {
+      int lrcCode = 0;
+      lrc = ytmHttpGetString(req->lyricUrl, 65536, 5000, 8000, 20000, lrcCode);
+    }
+    if (!lrc.length()) lrc = lookupLyricsOnline(req->title, req->artist);
     LyricResult *res = new LyricResult();
     if (res) {
       res->ok = lrc.length() > 0;
@@ -1387,18 +2245,24 @@ String lyricFilePath(const String &track) {
 }
 
 String findCoverFilePath(const String &track) {
+  if (!sdReady) return "";
   String base = sdPath(track);
   int dot = base.lastIndexOf('.');
   if (dot >= 0) base = base.substring(0, dot);
+  sdLock();
+  String result;
   String jpg = base + ".jpg";
-  if (SD.exists(jpg)) return jpg;
   String jpeg = base + ".jpeg";
-  if (SD.exists(jpeg)) return jpeg;
-  return "";
+  if (sdReady && SD.exists(jpg)) result = jpg;
+  else if (sdReady && SD.exists(jpeg)) result = jpeg;
+  sdUnlock();
+  return result;
 }
 
 void writeLyricCache(const String &track, const String &lrc, bool found) {
   if (!sdReady || downloadBusy || !track.length()) return;
+  sdLock();
+  if (!sdReady) { sdUnlock(); return; }
   String path = lyricFilePath(track);
   if (found) {
     if (SD.exists(path)) SD.remove(path);
@@ -1410,6 +2274,7 @@ void writeLyricCache(const String &track, const String &lrc, bool found) {
     File miss = SD.open(path + ".miss", FILE_WRITE);
     if (miss) miss.close();
   }
+  sdUnlock();
 }
 
 void queueLyricCacheWrite(const String &track, const String &content, bool found) {
@@ -1459,7 +2324,10 @@ bool enqueueTrackLyricLookup(const String &track, const String &title, const Str
   if (!cleanTitle.length()) return false;
   String trackPath = sdPath(track);
   String lrcPath = lyricFilePath(trackPath);
-  if (SD.exists(lrcPath) || SD.exists(lrcPath + ".miss")) return false;
+  sdLock();
+  bool cached = sdReady && (SD.exists(lrcPath) || SD.exists(lrcPath + ".miss"));
+  sdUnlock();
+  if (cached) return false;
   LyricRequest *req = new LyricRequest();
   if (!req) return false;
   req->stream = false; req->track = trackPath; req->title = cleanTitle; req->artist = cleanArtist;
@@ -1471,8 +2339,8 @@ void processPendingLocalLyricLookup(uint32_t nowMs) {
   if (!localLyricLookupPending || (int32_t)(nowMs - localLyricWaitUntil) < 0) return;
   localLyricLookupPending = false;
   if (!isPlaying || radioMode || !lyricsEnabled || lyricCount || !sdReady || downloadBusy ||
-      localLyricMissExists || localLyricSendCount >= 2 || currentTrackIndex >= trackCount) return;
-  String trackPath = sdPath(tracks[currentTrackIndex]);
+      localLyricMissExists || localLyricSendCount >= 2 || !currentTrackPath.length()) return;
+  String trackPath = sdPath(currentTrackPath);
   if (trackPath != localLyricTrackPath || !WiFi.isConnected()) return;
   String sendTitle = nowTitle; sendTitle.trim();
   String sendArtist = nowArtist; sendArtist.trim();
@@ -1485,11 +2353,12 @@ void processPendingLocalLyricLookup(uint32_t nowMs) {
   }
 }
 
-void requestStreamLyrics(const String &title, const String &artist) {
+void requestStreamLyrics(const String &title, const String &artist, const String &lyricUrl) {
   if (!lyricsEnabled || !WiFi.isConnected() || !lyricRequestQueue || !title.length()) return;
   LyricRequest *req = new LyricRequest();
   if (!req) return;
   req->stream = true; req->title = title; req->artist = artist;
+  req->lyricUrl = lyricUrl;
   if (xQueueSend(lyricRequestQueue, &req, 0) != pdTRUE) delete req;
 }
 
@@ -1499,11 +2368,12 @@ void processLyricResults() {
   while (xQueueReceive(lyricResultQueue, &res, 0) == pdTRUE && res) {
     if (res->stream) {
       if (radioMode && lyricsEnabled && nowTitle == res->title && nowArtist == res->artist && res->ok) {
+        currentLrcRaw = res->lrc;
         parseLyrics(res->lrc); lyricIndex = 0; dirty = true;
       }
     } else {
-      bool isCurrent = isPlaying && !radioMode && currentTrackIndex < trackCount &&
-                       sdPath(tracks[currentTrackIndex]) == res->track;
+      bool isCurrent = isPlaying && !radioMode && currentTrackPath.length() &&
+                       sdPath(currentTrackPath) == res->track;
       if (res->ok && isCurrent) { parseLyrics(res->lrc); lyricIndex = 0; dirty = true; }
       queueLyricCacheWrite(res->track, res->ok ? res->lrc : String(""), res->ok);
     }
@@ -1708,6 +2578,1334 @@ bool validFatFilename(const String &name) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// SD card manager: safe path handling, synchronized SD access, storage info,
+// directory listing/pagination, file operations, saved-music library and
+// background "Save to SD" download job support.
+// ---------------------------------------------------------------------------
+SemaphoreHandle_t sdMutex = nullptr;
+SemaphoreHandle_t saveMutex = nullptr;
+void sdLock() { if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY); }
+void sdUnlock() { if (sdMutex) xSemaphoreGive(sdMutex); }
+void saveLock() { if (saveMutex) xSemaphoreTake(saveMutex, portMAX_DELAY); }
+void saveUnlock() { if (saveMutex) xSemaphoreGive(saveMutex); }
+
+bool isSystemSdName(const String &name) {
+  String l = name; l.toLowerCase();
+  if (!l.length() || l[0] == '.') return true;
+  if (l == "system volume information") return true;
+  return l == "wifi.txt" || l == "wifi.json" || l == "config.json" ||
+         l == "settings.json" || l == "cbi-config.json" || l == "cbi-player.json";
+}
+bool isTempSdName(const String &name) {
+  String l = name; l.toLowerCase();
+  return l.endsWith(".part") || l.endsWith(".tmp");
+}
+bool isProtectedSdPath(const String &path) {
+  if (path == "/" || !path.length()) return true;
+  int start = 1;
+  while (start < (int)path.length()) {
+    int slash = path.indexOf('/', start);
+    if (slash < 0) slash = path.length();
+    String seg = path.substring(start, slash);
+    if (seg == ".." || seg == "." || seg.length() == 0 || isSystemSdName(seg)) return true;
+    start = slash + 1;
+  }
+  return false;
+}
+bool sdNormalizePath(const String &raw, String &out, bool allowRoot = false) {
+  out = "";
+  if (!raw.length() || raw.length() > 240) return false;
+  for (size_t i = 0; i < raw.length(); ++i) {
+    uint8_t c = (uint8_t)raw[i];
+    if (c == 0 || c == '\\') return false;
+  }
+  String p = raw;
+  if (p[0] != '/') p = "/" + p;
+  while (p.length() > 1 && p.endsWith("/")) p.remove(p.length() - 1);
+  if (p == "/") {
+    if (!allowRoot) return false;
+    out = "/";
+    return true;
+  }
+  int start = 1;
+  while (start <= (int)p.length()) {
+    int slash = p.indexOf('/', start);
+    if (slash < 0) slash = p.length();
+    String seg = p.substring(start, slash);
+    if (!seg.length() || seg == "." || seg == "..") return false;
+    if (!validFatFilename(seg) || isSystemSdName(seg)) return false;
+    out += "/";
+    out += seg;
+    start = slash + 1;
+  }
+  return out.length() > 1;
+}
+String sdBaseName(const String &path) {
+  int slash = path.lastIndexOf('/');
+  return slash >= 0 ? path.substring(slash + 1) : path;
+}
+String sdDirName(const String &path) {
+  int slash = path.lastIndexOf('/');
+  return slash <= 0 ? String("/") : path.substring(0, slash);
+}
+String sdJoin(const String &folder, const String &name) {
+  return folder == "/" ? String("/") + name : folder + "/" + name;
+}
+String sdExtLower(const String &name) {
+  int dot = name.lastIndexOf('.');
+  if (dot < 0) return "";
+  String ext = name.substring(dot); ext.toLowerCase();
+  return ext;
+}
+String sdEntryName(File &f) {
+  String p = f.path();
+  if (!p.length()) p = f.name();
+  p = sdPath(p);
+  return sdBaseName(p);
+}
+String sdLrcPathFor(const String &path) {
+  int dot = path.lastIndexOf('.');
+  String base = dot >= 0 ? path.substring(0, dot) : path;
+  return base + ".lrc";
+}
+bool sdStartsWithPathCI(const String &path, const String &base) {
+  // True when path equals base or is inside base (case-insensitive for FAT32).
+  if (path.length() < base.length()) return false;
+  if (!path.substring(0, base.length()).equalsIgnoreCase(base)) return false;
+  return path.length() == base.length() || path[base.length()] == '/';
+}
+bool sdFindEntryCI(const String &folder, const String &name, String *actualOut = nullptr) {
+  File dir = SD.open(folder);
+  if (!dir) return false;
+  bool found = false; String actual;
+  while (true) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    String nm = sdEntryName(f);
+    bool eq = nm.equalsIgnoreCase(name);
+    f.close();
+    if (eq) { found = true; actual = nm; break; }
+  }
+  dir.close();
+  if (found && actualOut) *actualOut = actual;
+  return found;
+}
+bool sdIsDirectory(const String &path) {
+  File f = SD.open(path);
+  if (!f) return false;
+  bool d = f.isDirectory();
+  f.close();
+  return d;
+}
+String sdUniqueName(const String &folder, const String &name, bool alsoCheckLrc = false) {
+  auto conflict = [&](const String &cand) {
+    if (sdFindEntryCI(folder, cand, nullptr)) return true;
+    if (alsoCheckLrc) {
+      String lrc = sdLrcPathFor(cand);
+      String lrcName = sdBaseName(lrc);
+      if (sdFindEntryCI(folder, lrcName, nullptr)) return true;
+    }
+    return false;
+  };
+  if (!conflict(name)) return name;
+  int dot = name.lastIndexOf('.');
+  String base = dot > 0 ? name.substring(0, dot) : name;
+  String ext = dot > 0 ? name.substring(dot) : "";
+  for (int i = 1; i < 1000; ++i) {
+    String suffix = "_" + String(i);
+    int maxBase = 100 - (int)ext.length() - (int)suffix.length();
+    if (maxBase < 1) maxBase = 1;
+    String b = utf8TruncateBytes(base, (size_t)maxBase);
+    String cand = b + suffix + ext;
+    if (!conflict(cand)) return cand;
+  }
+  return "";
+}
+uint64_t sdFreeBytes() {
+  if (!sdReady) return 0;
+  uint64_t total = SD.totalBytes(), used = SD.usedBytes();
+  return total > used ? total - used : 0;
+}
+void sdDeleteTempLocked(const String &path) {
+  if (path.length() && SD.exists(path)) SD.remove(path);
+}
+bool sdRenameRaw(const String &oldPath, const String &newPath) {
+  if (oldPath == newPath) return true;
+  if (SD.rename(oldPath, newPath)) return true;
+  if (oldPath.equalsIgnoreCase(newPath)) {
+    // FAT32 may refuse a pure case-change rename; use a same-folder temp name.
+    String tmp = sdJoin(sdDirName(oldPath), "cbi_rntmp.tmp");
+    if (SD.exists(tmp)) SD.remove(tmp);
+    if (SD.rename(oldPath, tmp)) {
+      if (SD.rename(tmp, newPath)) return true;
+      SD.rename(tmp, oldPath);
+    }
+  }
+  return false;
+}
+
+struct SdStats { uint32_t folders = 0, audio = 0, lrc = 0, temp = 0; };
+void sdStatsWalk(const String &folder, uint8_t depth, SdStats &st, uint16_t &visited) {
+  if (depth > 7 || visited > 2000) return;
+  File dir = SD.open(folder);
+  if (!dir) return;
+  std::vector<String> subdirs;
+  while (visited < 2000) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    ++visited;
+    String nm = sdEntryName(f);
+    String l = nm; l.toLowerCase();
+    bool skip = !nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss");
+    if (!skip) {
+      bool isDir = f.isDirectory();
+      if (isDir) {
+        ++st.folders;
+        subdirs.push_back(sdJoin(folder, nm));
+      } else if (isAudioFileName(l)) ++st.audio;
+      else if (l.endsWith(".lrc")) ++st.lrc;
+      else if (l.endsWith(".part") || l.endsWith(".tmp")) ++st.temp;
+    }
+    f.close();
+  }
+  dir.close();
+  for (auto &p : subdirs) sdStatsWalk(p, (uint8_t)(depth + 1), st, visited);
+}
+
+enum SdKind : uint8_t { SDK_OTHER = 0, SDK_DIR = 1, SDK_AUDIO = 2, SDK_LRC = 3, SDK_TEXT = 4 };
+const char *sdKindName(uint8_t kind) {
+  switch (kind) {
+    case SDK_DIR: return "dir";
+    case SDK_AUDIO: return "audio";
+    case SDK_LRC: return "lrc";
+    case SDK_TEXT: return "text";
+    default: return "other";
+  }
+}
+struct SdListEntry {
+  String name, fullPath;
+  uint64_t size = 0;
+  uint32_t mtime = 0;
+  uint8_t kind = SDK_OTHER;
+  bool temp = false, hasLrc = false, protectedFlag = false;
+  uint32_t count = 0;
+};
+
+void sendJsonDoc(int code, const JsonDocument &doc) {
+  String body; serializeJson(doc, body);
+  server.send(code, "application/json", body);
+}
+void sendJsonError(int code, const String &error, const String &message) {
+  JsonDocument doc; doc["ok"] = false; doc["error"] = error; doc["message"] = message;
+  sendJsonDoc(code, doc);
+}
+String sdMountStatusText() {
+  if (sdReady) return "mounted";
+  if (sdUserUnmounted) return "unmounted";
+  return "error";
+}
+
+void apiSdStorage() {
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["mounted"] = sdReady;
+  doc["status"] = sdMountStatusText();
+  doc["busy"] = downloadBusy.load();
+  uint64_t total = 0, used = 0, free = 0;
+  SdStats st;
+  if (sdReady) {
+    sdLock();
+    if (sdReady) {
+      total = SD.totalBytes(); used = SD.usedBytes(); free = total > used ? total - used : 0;
+      uint16_t visited = 0;
+      sdStatsWalk("/", 0, st, visited);
+    }
+    sdUnlock();
+  }
+  doc["total"] = total; doc["used"] = used; doc["free"] = free;
+  doc["usedPercent"] = total ? (uint32_t)(used * 100ULL / total) : 0;
+  doc["folders"] = st.folders; doc["audioFiles"] = st.audio; doc["lrcFiles"] = st.lrc; doc["tempFiles"] = st.temp;
+  sendJsonDoc(200, doc);
+}
+
+void apiSdList() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD hoặc thẻ đang bị ngắt."); return; }
+  String rawPath = server.hasArg("path") ? server.arg("path") : String("/");
+  String path;
+  if (!sdNormalizePath(rawPath, path, true)) { sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return; }
+  String filter = server.hasArg("filter") ? server.arg("filter") : String("all");
+  filter.toLowerCase();
+  String sort = server.hasArg("sort") ? server.arg("sort") : String("name");
+  sort.toLowerCase();
+  String order = server.hasArg("order") ? server.arg("order") : String("asc");
+  order.toLowerCase();
+  String q = server.hasArg("q") ? server.arg("q") : String(""); q.trim(); q.toLowerCase();
+  int offset = 0, limit = 48;
+  if (server.hasArg("offset")) parseNonNegIntArg(server.arg("offset"), offset);
+  if (server.hasArg("limit")) parseNonNegIntArg(server.arg("limit"), limit);
+  if (limit < 1) limit = 1;
+  if (limit > 50) limit = 50;
+  std::vector<SdListEntry> items;
+  bool notFound = false, notDir = false;
+  sdLock();
+  File dir = SD.open(path);
+  if (!dir) notFound = true;
+  else if (!dir.isDirectory()) notDir = true;
+  if (!notFound && !notDir) {
+    while (true) {
+      File f = dir.openNextFile();
+      if (!f) break;
+      String nm = sdEntryName(f);
+      String l = nm; l.toLowerCase();
+      if (!nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss")) { f.close(); continue; }
+      bool isDir = f.isDirectory();
+      SdListEntry e;
+      e.name = nm; e.fullPath = sdJoin(path, nm);
+      e.size = isDir ? 0 : (uint64_t)f.size();
+      e.mtime = (uint32_t)f.getLastWrite();
+      e.temp = !isDir && isTempSdName(nm);
+      e.protectedFlag = isSystemSdName(nm);
+      if (isDir) e.kind = SDK_DIR;
+      else if (e.temp) { e.kind = SDK_OTHER; }
+      else if (isAudioFileName(l)) e.kind = SDK_AUDIO;
+      else if (l.endsWith(".lrc")) e.kind = SDK_LRC;
+      else if (l.endsWith(".txt")) e.kind = SDK_TEXT;
+      else e.kind = SDK_OTHER;
+      f.close();
+      bool match = true;
+      if (filter == "audio") match = e.kind == SDK_AUDIO;
+      else if (filter == "lrc") match = e.kind == SDK_LRC;
+      else if (filter == "dir") match = e.kind == SDK_DIR;
+      else if (filter == "temp") match = e.temp;
+      else if (filter == "other") match = e.kind == SDK_OTHER && !e.temp;
+      if (match && q.length()) {
+        String nl = nm; nl.toLowerCase();
+        match = nl.indexOf(q) >= 0;
+      }
+      if (match) items.push_back(e);
+    }
+    dir.close();
+    std::sort(items.begin(), items.end(), [&](const SdListEntry &a, const SdListEntry &b) {
+      int cmp = 0;
+      if (sort == "size") {
+        cmp = a.size < b.size ? -1 : (a.size > b.size ? 1 : 0);
+        if (cmp == 0) cmp = strcasecmp(a.name.c_str(), b.name.c_str());
+      } else if (sort == "type") {
+        cmp = (int)a.kind - (int)b.kind;
+        if (cmp == 0) cmp = strcasecmp(a.name.c_str(), b.name.c_str());
+      } else if (sort == "newest") {
+        cmp = a.mtime < b.mtime ? -1 : (a.mtime > b.mtime ? 1 : 0);
+        if (cmp == 0) cmp = strcasecmp(a.name.c_str(), b.name.c_str());
+      } else {
+        cmp = strcasecmp(a.name.c_str(), b.name.c_str());
+        if (cmp == 0) cmp = a.name.compareTo(b.name);
+      }
+      return order == "desc" ? cmp > 0 : cmp < 0;
+    });
+  }
+  uint32_t total = 0;
+  std::vector<SdListEntry> page;
+  if (!notFound && !notDir) {
+    total = (uint32_t)items.size();
+    if (offset > (int)total) offset = (int)total;
+    int end = offset + limit;
+    if (end > (int)total) end = (int)total;
+    for (int i = offset; i < end; ++i) page.push_back(items[i]);
+    // Expensive details (lrc lookup, folder child count) only for the returned page.
+    for (auto &e : page) {
+      if (e.kind == SDK_AUDIO) e.hasLrc = SD.exists(sdLrcPathFor(e.fullPath));
+      else if (e.kind == SDK_DIR) {
+        File d = SD.open(e.fullPath);
+        if (d) {
+          while (e.count < 500) {
+            File c = d.openNextFile();
+            if (!c) break;
+            String nm = sdEntryName(c);
+            String nl = nm; nl.toLowerCase();
+            bool ok = nm.length() && nm[0] != '.' && !isSystemSdName(nm) && !nl.endsWith(".miss");
+            c.close();
+            if (ok) ++e.count;
+          }
+          d.close();
+        }
+      }
+    }
+  }
+  sdUnlock();
+  if (notFound) { sendJsonError(404, "not_found", "Không tìm thấy thư mục."); return; }
+  if (notDir) { sendJsonError(400, "not_dir", "Đường dẫn không phải thư mục."); return; }
+  JsonDocument doc;
+  doc["ok"] = true; doc["path"] = path; doc["parent"] = path == "/" ? String("/") : sdDirName(path);
+  doc["filter"] = filter; doc["sort"] = sort; doc["order"] = order; doc["q"] = q;
+  doc["total"] = total; doc["offset"] = offset; doc["limit"] = limit;
+  doc["hasMore"] = (offset + (int)page.size()) < (int)total;
+  JsonArray arr = doc["entries"].to<JsonArray>();
+  for (auto &e : page) {
+    JsonObject o = arr.add<JsonObject>();
+    o["name"] = e.name; o["path"] = e.fullPath; o["kind"] = sdKindName(e.kind);
+    o["isDir"] = e.kind == SDK_DIR; o["size"] = e.size; o["mtime"] = e.mtime;
+    o["temp"] = e.temp; o["hasLrc"] = e.hasLrc; o["protected"] = e.protectedFlag;
+    o["count"] = e.count; o["ext"] = sdExtLower(e.name);
+  }
+  sendJsonDoc(200, doc);
+}
+
+struct SdFolderInfo { String path, name; uint8_t depth = 0; };
+void sdCollectFoldersRec(const String &folder, uint8_t depth, std::vector<SdFolderInfo> &out, const std::vector<String> &excludes) {
+  if (depth > 6 || out.size() >= 220) return;
+  File dir = SD.open(folder);
+  if (!dir) return;
+  std::vector<SdFolderInfo> children;
+  while (out.size() + children.size() < 220) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    String nm = sdEntryName(f);
+    bool isDir = f.isDirectory();
+    f.close();
+    if (!isDir || !nm.length() || nm[0] == '.' || isSystemSdName(nm) || !validFatFilename(nm)) continue;
+    String p = sdJoin(folder, nm);
+    bool excluded = false;
+    for (auto &ex : excludes) if (ex.length() && sdStartsWithPathCI(p, ex)) { excluded = true; break; }
+    if (excluded) continue;
+    children.push_back({p, nm, (uint8_t)(depth + 1)});
+  }
+  dir.close();
+  std::sort(children.begin(), children.end(), [](const SdFolderInfo &a, const SdFolderInfo &b) {
+    return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+  });
+  for (auto &c : children) {
+    if (out.size() >= 220) break;
+    out.push_back(c);
+  }
+  for (auto &c : children) {
+    if (out.size() >= 220) break;
+    sdCollectFoldersRec(c.path, c.depth, out, excludes);
+  }
+}
+
+void apiSdFolders() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  std::vector<String> excludes;
+  if (server.hasArg("exclude") && server.arg("exclude").length()) {
+    String rawEx = server.arg("exclude");
+    int pos = 0;
+    while (pos < (int)rawEx.length()) {
+      int sc = rawEx.indexOf(';', pos);
+      if (sc < 0) sc = rawEx.length();
+      String seg = rawEx.substring(pos, sc); seg.trim();
+      if (seg.length()) {
+        String np;
+        if (sdNormalizePath(seg, np, false)) excludes.push_back(np);
+      }
+      pos = sc + 1;
+    }
+  }
+  std::vector<SdFolderInfo> out;
+  sdLock();
+  out.push_back({"/", "Thẻ SD", 0});
+  sdCollectFoldersRec("/", 0, out, excludes);
+  sdUnlock();
+  JsonDocument doc; doc["ok"] = true;
+  JsonArray arr = doc["folders"].to<JsonArray>();
+  for (auto &f : out) {
+    JsonObject o = arr.add<JsonObject>();
+    o["path"] = f.path; o["name"] = f.name; o["depth"] = f.depth;
+  }
+  sendJsonDoc(200, doc);
+}
+
+// ---- Saved music library (Part 2) ----
+struct SavedAudioEntry { String path, name, folder; uint64_t size = 0; bool hasLrc = false; };
+void sdSavedWalk(const String &folder, uint8_t depth, std::vector<SavedAudioEntry> &out, uint16_t &visited) {
+  if (depth > 6 || out.size() >= 300 || visited > 2000) return;
+  File dir = SD.open(folder);
+  if (!dir) return;
+  while (out.size() < 300 && visited < 2000) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    ++visited;
+    String nm = sdEntryName(f);
+    bool isDir = f.isDirectory();
+    String l = nm; l.toLowerCase();
+    if (!nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss")) { f.close(); continue; }
+    String full = sdJoin(folder, nm);
+    if (isDir) {
+      f.close();
+      sdSavedWalk(full, depth + 1, out, visited);
+      continue;
+    }
+    if (isAudioFileName(l)) {
+      SavedAudioEntry e; e.path = full; e.name = nm; e.folder = folder;
+      e.size = (uint64_t)f.size(); e.hasLrc = SD.exists(sdLrcPathFor(full));
+      out.push_back(e);
+    }
+    f.close();
+  }
+  dir.close();
+}
+
+void apiSavedList() {
+  JsonDocument doc;
+  doc["ok"] = true; doc["mounted"] = sdReady; doc["status"] = sdMountStatusText();
+  String q = server.hasArg("q") ? server.arg("q") : String(""); q.trim(); q.toLowerCase();
+  String folderFilter = server.hasArg("folder") ? server.arg("folder") : String("");
+  std::vector<SavedAudioEntry> all;
+  if (sdReady) {
+    sdLock();
+    uint16_t visited = 0;
+    sdSavedWalk("/", 0, all, visited);
+    sdUnlock();
+  }
+  std::sort(all.begin(), all.end(), [](const SavedAudioEntry &a, const SavedAudioEntry &b) {
+    int c = strcasecmp(a.folder.c_str(), b.folder.c_str());
+    if (c == 0) c = strcasecmp(a.name.c_str(), b.name.c_str());
+    return c < 0;
+  });
+  std::vector<String> folders;
+  JsonArray arr = doc["items"].to<JsonArray>();
+  uint32_t total = 0;
+  for (auto &e : all) {
+    if (!folders.size() || folders.back() != e.folder) {
+      bool known = false;
+      for (auto &f : folders) if (f == e.folder) { known = true; break; }
+      if (!known) folders.push_back(e.folder);
+    }
+    if (folderFilter.length() && e.folder != folderFilter) continue;
+    if (q.length()) { String nl = e.name; nl.toLowerCase(); if (nl.indexOf(q) < 0) continue; }
+    JsonObject o = arr.add<JsonObject>();
+    o["path"] = e.path; o["name"] = e.name; o["folder"] = e.folder; o["size"] = e.size;
+    o["hasLrc"] = e.hasLrc;
+    o["playing"] = (isPlaying && !radioMode && currentTrackPath.length() && currentTrackPath == e.path);
+    ++total;
+  }
+  std::sort(folders.begin(), folders.end(), [](const String &a, const String &b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
+  JsonArray fArr = doc["folders"].to<JsonArray>();
+  for (auto &f : folders) fArr.add(f);
+  doc["total"] = total;
+  sendJsonDoc(200, doc);
+}
+
+// ---- Safe recursive copy/delete helpers (caller holds sdLock) ----
+bool sdCopyFileRaw(const String &src, const String &dst) {
+  if (SD.exists(dst)) return false;
+  uint8_t *buf = (uint8_t *)malloc(4096);
+  if (!buf) return false;
+  File in = SD.open(src, FILE_READ);
+  if (!in) { free(buf); return false; }
+  String temp = dst + ".part";
+  if (SD.exists(temp)) SD.remove(temp);
+  File out = SD.open(temp, FILE_WRITE);
+  if (!out) { in.close(); free(buf); return false; }
+  bool ok = true; uint32_t copied = 0;
+  for (;;) {
+    size_t n = in.read(buf, 4096);
+    if (n == 0) break;
+    if (out.write(buf, n) != n) { ok = false; break; }
+    copied += (uint32_t)n;
+    if ((copied & 0xFFFF) < 4096) vTaskDelay(1);
+  }
+  in.close(); out.close(); free(buf);
+  if (!ok) { if (SD.exists(temp)) SD.remove(temp); return false; }
+  if (!SD.rename(temp, dst)) { if (SD.exists(temp)) SD.remove(temp); return false; }
+  return true;
+}
+bool sdDeleteRecursiveLocked(const String &path, uint8_t depth) {
+  if (depth > 8) return false;
+  if (!SD.exists(path)) return false;
+  if (!sdIsDirectory(path)) return SD.remove(path);
+  File dir = SD.open(path);
+  if (!dir) return false;
+  std::vector<String> children;
+  while (children.size() < 2000) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    String nm = sdEntryName(f);
+    f.close();
+    if (nm.length() && nm != "." && nm != "..") children.push_back(nm);
+  }
+  dir.close();
+  bool ok = true;
+  for (auto &nm : children) {
+    String child = sdJoin(path, nm);
+    if (!sdDeleteRecursiveLocked(child, depth + 1)) ok = false;
+  }
+  if (ok) ok = SD.rmdir(path);
+  return ok;
+}
+bool sdCopyTreeLocked(const String &src, const String &dst, uint8_t depth) {
+  if (depth > 8) return false;
+  if (!sdIsDirectory(src)) return sdCopyFileRaw(src, dst);
+  if (!SD.mkdir(dst.c_str())) return false;
+  File dir = SD.open(src);
+  if (!dir) return false;
+  std::vector<String> children;
+  while (children.size() < 2000) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    String nm = sdEntryName(f);
+    String l = nm; l.toLowerCase();
+    bool skip = !nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss");
+    f.close();
+    if (!skip) children.push_back(nm);
+  }
+  dir.close();
+  for (auto &nm : children) {
+    String s = sdJoin(src, nm), d = sdJoin(dst, nm);
+    bool ok = sdCopyTreeLocked(s, d, depth + 1);
+    if (!ok) { sdDeleteRecursiveLocked(dst, 0); return false; }
+  }
+  return true;
+}
+bool sdPathSizeLocked(const String &path, uint64_t &total, uint8_t depth, uint16_t &visited) {
+  if (depth > 8 || visited > 4000) return false;
+  if (!sdIsDirectory(path)) {
+    File f = SD.open(path, FILE_READ);
+    if (!f) return false;
+    total += (uint64_t)f.size(); f.close(); ++visited;
+    return true;
+  }
+  File dir = SD.open(path);
+  if (!dir) return false;
+  std::vector<String> subdirs;
+  while (visited <= 4000) {
+    File f = dir.openNextFile();
+    if (!f) break;
+    ++visited;
+    String nm = sdEntryName(f); bool isDir = f.isDirectory(); f.close();
+    String l = nm; l.toLowerCase();
+    bool skip = !nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss");
+    if (skip) continue;
+    if (isDir) subdirs.push_back(sdJoin(path, nm));
+    else {
+      File child = SD.open(sdJoin(path, nm), FILE_READ);
+      if (child) { total += (uint64_t)child.size(); child.close(); }
+    }
+  }
+  dir.close();
+  for (auto &p : subdirs)
+    if (!sdPathSizeLocked(p, total, (uint8_t)(depth + 1), visited)) return false;
+  return true;
+}
+
+// Returns newline separated paths from a POST argument, validated by caller.
+std::vector<String> splitSdPathsArg(const String &raw) {
+  std::vector<String> out;
+  int start = 0;
+  while (start < (int)raw.length()) {
+    int nl = raw.indexOf('\n', start);
+    if (nl < 0) nl = raw.length();
+    String p = raw.substring(start, nl); p.trim();
+    if (p.length()) out.push_back(p);
+    start = nl + 1;
+  }
+  return out;
+}
+void stopLocalPlaybackForSdOp() {
+  if (isPlaying && !radioMode) stopTrack();
+}
+
+void apiSdMkdir() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+  String raw;
+  if (server.hasArg("path")) raw = server.arg("path");
+  else {
+    String parent, name = server.arg("name");
+    if (!server.hasArg("parent") || !server.hasArg("name") ||
+        !sdNormalizePath(server.arg("parent"), parent, true) || !validFatFilename(name) || isSystemSdName(name)) {
+      sendJsonError(400, "bad_name", "Tên thư mục không hợp lệ."); return;
+    }
+    raw = sdJoin(parent, name);
+  }
+  String path;
+  if (!sdNormalizePath(raw, path, false)) { sendJsonError(400, "bad_path", "Tên/đường dẫn thư mục không hợp lệ."); return; }
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  bool parentMissing = false, conflict = false, ok = false;
+  String parent = sdDirName(path), name = sdBaseName(path);
+  if (!sdIsDirectory(parent)) parentMissing = true;
+  else if (sdFindEntryCI(parent, name, nullptr)) conflict = true;
+  else ok = SD.mkdir(path.c_str());
+  sdUnlock();
+  if (parentMissing) { sendJsonError(404, "no_parent", "Thư mục cha không tồn tại."); return; }
+  if (conflict) { sendJsonError(409, "exists", "Đã có tệp/thư mục cùng tên."); return; }
+  if (!ok) { sendJsonError(500, "mkdir_failed", "Không tạo được thư mục."); return; }
+  JsonDocument doc; doc["ok"] = true; doc["path"] = path;
+  sendJsonDoc(200, doc);
+}
+
+void apiSdRename() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+  String path, newName = server.arg("name"); newName.trim();
+  if (!sdNormalizePath(server.arg("path"), path, false)) { sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return; }
+  if (isProtectedSdPath(path)) { sendJsonError(403, "protected", "Không thể đổi tên tệp/thư mục hệ thống."); return; }
+  if (!validFatFilename(newName) || isSystemSdName(newName) || isTempSdName(newName)) {
+    sendJsonError(400, "bad_name", "Tên mới không hợp lệ."); return;
+  }
+  String parent = sdDirName(path);
+  String oldName = sdBaseName(path);
+  bool isDir = false;
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  String actualOld;
+  if (!sdFindEntryCI(parent, oldName, &actualOld)) { sdUnlock(); sendJsonError(404, "not_found", "Không tìm thấy tệp/thư mục."); return; }
+  String oldPath = sdJoin(parent, actualOld);
+  isDir = sdIsDirectory(oldPath);
+  if (!isDir) {
+    String oldExt = sdExtLower(actualOld);
+    String newLower = newName; newLower.toLowerCase();
+    if (oldExt.length() && !newLower.endsWith(oldExt)) {
+      sdUnlock(); sendJsonError(400, "keep_ext", "Phải giữ nguyên phần mở rộng tệp."); return;
+    }
+  }
+  bool hasLrcSibling = false; String lrcActual;
+  if (!isDir && isAudioFileName(oldName)) {
+    String lrcName = sdBaseName(sdLrcPathFor(oldPath));
+    hasLrcSibling = sdFindEntryCI(parent, lrcName, &lrcActual);
+  }
+  bool renameLrc = hasLrcSibling && (!server.hasArg("renameLrc") || argEnabled(server.arg("renameLrc")));
+  String newPath = sdJoin(parent, newName);
+  String conflictActual;
+  if (sdFindEntryCI(parent, newName, &conflictActual) && conflictActual != actualOld) {
+    sdUnlock(); sendJsonError(409, "exists", "Đã có tệp/thư mục cùng tên."); return;
+  }
+  if (sdFindEntryCI(parent, newName, &conflictActual) && conflictActual == actualOld && newName != actualOld) {
+    // Pure case change: still handled by sdRenameRaw; no extra conflict.
+  }
+  bool ok = sdRenameRaw(oldPath, newPath);
+  bool lrcOk = true;
+  if (ok && renameLrc) {
+    String newLrcName = sdBaseName(sdLrcPathFor(newPath));
+    lrcOk = sdRenameRaw(sdJoin(parent, lrcActual), sdJoin(parent, newLrcName));
+    if (!lrcOk) sdRenameRaw(newPath, oldPath);
+  }
+  sdUnlock();
+  if (!ok) { sendJsonError(500, "rename_failed", "Không đổi tên được (tên có thể không hợp lệ trên FAT32)."); return; }
+  if (!lrcOk) { sendJsonError(500, "lrc_rename_failed", "Đã hoàn tác: không đổi tên được file .lrc đi kèm."); return; }
+  pendingLibraryRescan = true;
+  JsonDocument doc; doc["ok"] = true; doc["path"] = newPath;
+  doc["renamedLrc"] = renameLrc && lrcOk;
+  sendJsonDoc(200, doc);
+}
+
+void apiSdMoveOrCopy(bool isCopy) {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+  std::vector<String> rawPaths = splitSdPathsArg(server.arg("paths"));
+  String dest;
+  if (!rawPaths.size()) { sendJsonError(400, "no_paths", "Chưa chọn tệp/thư mục."); return; }
+  if (!sdNormalizePath(server.arg("dest"), dest, true)) { sendJsonError(400, "bad_dest", "Thư mục đích không hợp lệ."); return; }
+  std::vector<String> srcPaths;
+  for (auto &rp : rawPaths) {
+    String p;
+    if (!sdNormalizePath(rp, p, false)) { sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return; }
+    if (isProtectedSdPath(p)) { sendJsonError(403, "protected", "Không thể thao tác tệp/thư mục hệ thống."); return; }
+    srcPaths.push_back(p);
+  }
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  if (!sdIsDirectory(dest)) { sdUnlock(); sendJsonError(404, "no_dest", "Thư mục đích không tồn tại."); return; }
+  struct Op { String src, srcActual, dst, dstActual; };
+  std::vector<Op> ops;
+  String errorCode, errorMsg; int errorStatus = 0;
+  for (auto &p : srcPaths) {
+    String parent = sdDirName(p), name = sdBaseName(p), actual;
+    if (!sdFindEntryCI(parent, name, &actual)) { errorStatus = 404; errorCode = "not_found"; errorMsg = "Không tìm thấy: " + name; break; }
+    String src = sdJoin(parent, actual);
+    bool isDir = sdIsDirectory(src);
+    if (isDir && sdStartsWithPathCI(dest, src)) { errorStatus = 400; errorCode = "into_self"; errorMsg = "Không thể sao chép/di chuyển thư mục vào thư mục con của chính nó."; break; }
+    if (sdDirName(src).equalsIgnoreCase(dest) && !isCopy) { errorStatus = 400; errorCode = "same_folder"; errorMsg = "Mục đã ở trong thư mục này: " + actual; break; }
+    String existing;
+    if (sdFindEntryCI(dest, actual, &existing)) { errorStatus = 409; errorCode = "exists"; errorMsg = "Đã có mục cùng tên trong thư mục đích: " + actual; break; }
+    Op op; op.src = src; op.srcActual = actual; op.dst = sdJoin(dest, actual);
+    if (sdIsDirectory(op.dst)) { errorStatus = 409; errorCode = "exists"; errorMsg = "Đã có thư mục cùng tên trong thư mục đích."; break; }
+    ops.push_back(op);
+  }
+  if (errorStatus) { sdUnlock(); sendJsonError(errorStatus, errorCode, errorMsg); return; }
+  if (isCopy) {
+    uint64_t total = 0; uint16_t visited = 0;
+    for (auto &op : ops) {
+      if (!sdPathSizeLocked(op.src, total, 0, visited)) { sdUnlock(); sendJsonError(500, "size_failed", "Không đọc được dung lượng nguồn."); return; }
+    }
+    uint64_t free = sdFreeBytes();
+    if (total + 65536ULL > free) {
+      sdUnlock();
+      JsonDocument doc; doc["ok"] = false; doc["error"] = "card_full";
+      doc["message"] = "Thẻ SD không đủ dung lượng trống."; doc["required"] = total; doc["free"] = free;
+      sendJsonDoc(507, doc); return;
+    }
+  }
+  std::vector<Op> done;
+  bool failed = false; String failedName;
+  for (auto &op : ops) {
+    bool ok = isCopy ? sdCopyTreeLocked(op.src, op.dst, 0) : sdRenameRaw(op.src, op.dst);
+    if (!ok) { failed = true; failedName = op.srcActual; break; }
+    done.push_back(op);
+  }
+  if (failed) {
+    // Roll back this request so a partial batch is not left behind.
+    for (auto it = done.rbegin(); it != done.rend(); ++it) {
+      if (isCopy) sdDeleteRecursiveLocked(it->dst, 0); else sdRenameRaw(it->dst, it->src);
+    }
+    if (isCopy) {
+      for (auto &op : ops) if (op.dst != "") { /* destination of failed copy cleaned by helper */ }
+    }
+  }
+  sdUnlock();
+  if (failed) { sendJsonError(500, isCopy ? "copy_failed" : "move_failed", "Thao tác thất bại: " + failedName); return; }
+  pendingLibraryRescan = true;
+  JsonDocument doc; doc["ok"] = true; doc["count"] = (int)done.size();
+  sendJsonDoc(200, doc);
+}
+
+void apiSdDelete() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+  std::vector<String> rawPaths = splitSdPathsArg(server.arg("paths"));
+  if (!rawPaths.size()) { sendJsonError(400, "no_paths", "Chưa chọn tệp/thư mục."); return; }
+  bool deleteLrc = server.hasArg("deleteLrc") && argEnabled(server.arg("deleteLrc"));
+  std::vector<String> paths;
+  for (auto &rp : rawPaths) {
+    String p;
+    if (!sdNormalizePath(rp, p, false)) { sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return; }
+    if (isProtectedSdPath(p)) { sendJsonError(403, "protected", "Không thể xóa tệp/thư mục hệ thống."); return; }
+    paths.push_back(p);
+  }
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  int deleted = 0; bool anyLibraryChange = false;
+  JsonDocument doc; doc["ok"] = true;
+  JsonArray errors = doc["errors"].to<JsonArray>();
+  for (auto &p : paths) {
+    String parent = sdDirName(p), name = sdBaseName(p), actual;
+    if (!sdFindEntryCI(parent, name, &actual)) {
+      JsonObject e = errors.add<JsonObject>(); e["path"] = p; e["error"] = "not_found"; continue;
+    }
+    String full = sdJoin(parent, actual);
+    bool isDir = sdIsDirectory(full);
+    String lower = actual; lower.toLowerCase();
+    bool libFile = isDir || isAudioFileName(lower) || lower.endsWith(".lrc");
+    bool ok = sdDeleteRecursiveLocked(full, 0);
+    if (!ok) { JsonObject e = errors.add<JsonObject>(); e["path"] = p; e["error"] = "delete_failed"; continue; }
+    if (!isDir && isAudioFileName(lower) && deleteLrc) {
+      String lrc = sdLrcPathFor(full), lrcActual;
+      String lrcName = sdBaseName(lrc);
+      if (sdFindEntryCI(sdDirName(lrc), lrcName, &lrcActual)) SD.remove(sdJoin(sdDirName(lrc), lrcActual));
+      String miss = lrc + ".miss";
+      if (SD.exists(miss)) SD.remove(miss);
+      if (SD.exists(miss)) SD.remove(miss);
+    }
+    if (!isDir && lower.endsWith(".lrc")) {
+      String miss = full + ".miss";
+      if (SD.exists(miss)) SD.remove(miss);
+    }
+    ++deleted;
+    if (libFile) anyLibraryChange = true;
+  }
+  sdUnlock();
+  if (deleted > 0 && anyLibraryChange) pendingLibraryRescan = true;
+  doc["deleted"] = deleted;
+  doc["ok"] = deleted > 0 || errors.size() == 0;
+  sendJsonDoc(deleted > 0 ? 200 : 404, doc);
+}
+
+void apiSdCleanTemp() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể dọn tệp tạm."); return; }
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  std::vector<String> temps;
+  // Collect temp paths first, then remove to keep directory iteration stable.
+  struct Walker {
+    static void run(const String &folder, uint8_t depth, std::vector<String> &out) {
+      if (depth > 7 || out.size() >= 400) return;
+      File dir = SD.open(folder);
+      if (!dir) return;
+      std::vector<String> subdirs;
+      while (out.size() < 400) {
+        File f = dir.openNextFile();
+        if (!f) break;
+        String nm = sdEntryName(f); bool isDir = f.isDirectory(); f.close();
+        if (!nm.length() || nm[0] == '.' || isSystemSdName(nm)) continue;
+        String full = sdJoin(folder, nm);
+        if (isDir) subdirs.push_back(full);
+        else if (isTempSdName(nm)) out.push_back(full);
+      }
+      dir.close();
+      for (auto &p : subdirs) run(p, (uint8_t)(depth + 1), out);
+    }
+  };
+  Walker::run("/", 0, temps);
+  int deleted = 0; uint64_t freed = 0;
+  for (auto &p : temps) {
+    File f = SD.open(p, FILE_READ);
+    size_t sz = f ? f.size() : 0;
+    if (f) f.close();
+    if (SD.remove(p)) { ++deleted; freed += sz; }
+  }
+  sdUnlock();
+  JsonDocument doc; doc["ok"] = true; doc["deleted"] = deleted; doc["freed"] = freed;
+  sendJsonDoc(200, doc);
+}
+
+void apiSdPreview() {
+  if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+  String path;
+  if (!sdNormalizePath(server.arg("path"), path, false) || isProtectedSdPath(path)) {
+    sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return;
+  }
+  String lower = path; lower.toLowerCase();
+  if (!lower.endsWith(".lrc") && !lower.endsWith(".txt")) {
+    sendJsonError(400, "bad_type", "Chỉ xem trước được tệp .lrc hoặc .txt."); return;
+  }
+  sdLock();
+  String parent = sdDirName(path), name = sdBaseName(path), actual;
+  if (!sdFindEntryCI(parent, name, &actual)) { sdUnlock(); sendJsonError(404, "not_found", "Không tìm thấy tệp."); return; }
+  String full = sdJoin(parent, actual);
+  if (sdIsDirectory(full)) { sdUnlock(); sendJsonError(400, "is_dir", "Đây là thư mục."); return; }
+  File f = SD.open(full, FILE_READ);
+  if (!f) { sdUnlock(); sendJsonError(500, "open_failed", "Không mở được tệp."); return; }
+  size_t size = f.size();
+  if (size >= 65536) { f.close(); sdUnlock(); sendJsonError(413, "too_big", "Tệp quá lớn để xem trước (tối đa 64 KB)."); return; }
+  String text; text.reserve(size + 1);
+  char buf[256];
+  while (f.available()) {
+    size_t n = f.readBytes(buf, sizeof(buf));
+    if (!n) break;
+    text.concat(buf, n);
+  }
+  f.close(); sdUnlock();
+  // Drop raw control/NUL bytes so JSON.parse() on the web side never breaks.
+  String safeText; safeText.reserve(text.length());
+  for (size_t i = 0; i < text.length(); ++i) {
+    uint8_t c = (uint8_t)text[i];
+    if (c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7E)) safeText += char(c);
+    else if (c >= 0x80) safeText += char(c); // keep UTF-8 bytes (e.g. Vietnamese)
+    else safeText += ' ';
+  }
+  JsonDocument doc; doc["ok"] = true; doc["path"] = full; doc["name"] = actual;
+  doc["size"] = (uint32_t)size; doc["ext"] = sdExtLower(actual); doc["text"] = safeText;
+  sendJsonDoc(200, doc);
+}
+
+void apiSdDownloadFile() {
+  if (!sdReady) { server.send(503, "text/plain; charset=utf-8", "Chưa gắn thẻ SD."); return; }
+  if (downloadBusy) { server.send(409, "text/plain; charset=utf-8", "Đang tải xuống lên SD, thử lại sau."); return; }
+  String path;
+  if (!sdNormalizePath(server.arg("path"), path, false) || isProtectedSdPath(path)) {
+    server.send(400, "text/plain; charset=utf-8", "Đường dẫn không hợp lệ."); return;
+  }
+  stopLocalPlaybackForSdOp();
+  sdLock();
+  String parent = sdDirName(path), name = sdBaseName(path), actual;
+  if (!sdFindEntryCI(parent, name, &actual)) { sdUnlock(); server.send(404, "text/plain; charset=utf-8", "Không tìm thấy tệp."); return; }
+  String full = sdJoin(parent, actual);
+  if (sdIsDirectory(full)) { sdUnlock(); server.send(400, "text/plain; charset=utf-8", "Không thể tải thư mục."); return; }
+  File f = SD.open(full, FILE_READ);
+  if (!f) { sdUnlock(); server.send(500, "text/plain; charset=utf-8", "Không mở được tệp."); return; }
+  size_t size = f.size();
+  uint8_t *buf = (uint8_t *)malloc(4096);
+  if (!buf) { f.close(); sdUnlock(); server.send(500, "text/plain; charset=utf-8", "Hết bộ nhớ."); return; }
+  String ext = sdExtLower(actual);
+  String dlName = actual;
+  String safeName;
+  for (size_t i = 0; i < dlName.length(); ++i) {
+    uint8_t c = (uint8_t)dlName[i];
+    if ((c >= 0x20 && c <= 0x7E) && c != '"' && c != '\\' && c != '/') safeName += char(c);
+    else safeName += '_';
+  }
+  safeName.trim();
+  if (!safeName.length() || safeName[0] == '.') safeName = String("sd-file") + ext;
+  server.setContentLength(size);
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + safeName + "\"");
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/octet-stream", "");
+  size_t remaining = size;
+  while (remaining > 0 && server.client().connected()) {
+    size_t want = remaining > 4096 ? 4096 : remaining;
+    size_t got = f.read(buf, want);
+    if (!got) break;
+    server.sendContent((const char *)buf, got);
+    remaining -= got;
+    vTaskDelay(1);
+  }
+  f.close(); free(buf); sdUnlock();
+}
+
+// ---- SD manager upload handler support ----
+constexpr uint8_t maxSdUploadResults = 8;
+struct SdUploadResult { String name, path; uint64_t size = 0; bool ok = false; String error; };
+SdUploadResult sdUploadResults[maxSdUploadResults];
+uint8_t sdUploadResultCount = 0;
+bool sdUploadRequestActive = false;
+File sdUploadFile;
+String sdUploadTemp, sdUploadFinal, sdUploadErr, sdUploadFolder, sdUploadName;
+uint64_t sdUploadBytes = 0;
+uint64_t sdUploadFreeBefore = 0;
+bool sdUploadFailed = true, sdUploadActive = false;
+
+// ---- Save-to-SD (Part 1) background job helpers ----
+enum SavePhase : uint8_t { SAVE_IDLE = 0, SAVE_QUEUED, SAVE_RUNNING, SAVE_DONE, SAVE_ERROR, SAVE_CANCELED };
+enum SaveErrCode : uint8_t { SAVE_E_OK = 0, SAVE_E_UNSUPPORTED, SAVE_E_LIVE, SAVE_E_FULL, SAVE_E_TOO_LARGE };
+struct SaveJobState {
+  uint8_t phase = SAVE_IDLE;
+  String message, name, folder, finalName, url;
+  uint32_t bytes = 0, total = 0;
+  bool lyricSaved = false, coverSaved = false;
+};
+SaveJobState saveJob;
+struct SaveRequestData { String folder, filename, lyricText, lyricUrl, coverUrl; bool withLyric = false, withCover = false, overwrite = false; };
+SaveRequestData saveRequest;
+std::atomic<uint32_t> saveProgressBytes{0}, saveProgressTotal{0};
+std::atomic<bool> saveJobActive{false};
+std::atomic<bool> saveCancelPending{false};
+constexpr uint32_t saveMaxBytes = 25UL * 1024 * 1024;
+
+void saveJobReset(const String &url, const String &folder, const String &name) {
+  saveLock();
+  saveJob.phase = SAVE_QUEUED; saveJob.message = ""; saveJob.name = name;
+  saveJob.folder = folder; saveJob.finalName = ""; saveJob.url = url;
+  saveJob.bytes = 0; saveJob.total = 0; saveJob.lyricSaved = false; saveJob.coverSaved = false;
+  saveUnlock();
+  saveProgressBytes.store(0); saveProgressTotal.store(0);
+}
+void saveJobFinish(uint8_t phase, const String &message, const String &finalName = "", bool lyricSaved = false, bool coverSaved = false) {
+  saveLock();
+  saveJob.phase = phase;
+  if (message.length()) saveJob.message = message;
+  if (finalName.length()) saveJob.finalName = finalName;
+  if (phase == SAVE_DONE) { saveJob.lyricSaved = lyricSaved; saveJob.coverSaved = coverSaved; }
+  saveUnlock();
+}
+
+String saveUrlProblem(const String &url) {
+  if (!url.length()) return "no_source";
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return "bad_scheme";
+  String path = url;
+  int q = path.indexOf('?'); if (q >= 0) path = path.substring(0, q);
+  int h = path.indexOf('#'); if (h >= 0) path = path.substring(0, h);
+  String l = path; l.toLowerCase();
+  if (l.endsWith(".m3u8") || l.endsWith(".m3u") || l.endsWith(".pls") || l.indexOf(".m3u8") >= 0) return "hls_playlist";
+  return "";
+}
+String saveExtFromContentType(const String &ctIn) {
+  String ct = ctIn; ct.toLowerCase();
+  int semi = ct.indexOf(';'); if (semi >= 0) ct = ct.substring(0, semi);
+  ct.trim();
+  if (ct == "audio/mpeg" || ct == "audio/mp3" || ct == "audio/x-mp3") return ".mp3";
+  if (ct == "audio/mp4" || ct == "audio/x-m4a" || ct == "audio/m4a" || ct == "video/mp4" || ct == "application/mp4") return ".m4a";
+  if (ct == "audio/wav" || ct == "audio/x-wav" || ct == "audio/wave" || ct == "audio/vnd.wave") return ".wav";
+  if (ct == "audio/flac" || ct == "audio/x-flac") return ".flac";
+  if (ct == "audio/ogg" || ct == "application/ogg" || ct == "video/ogg") return ".ogg";
+  return "";
+}
+struct SavePrecheckCtx { uint8_t code = SAVE_E_OK; uint64_t freeLimit = 0; };
+uint8_t evaluateSaveMeta(const HttpGetMeta &m, uint64_t freeLimit) {
+  String ct = m.contentType; ct.toLowerCase();
+  int semi = ct.indexOf(';'); if (semi >= 0) ct = ct.substring(0, semi);
+  ct.trim();
+  bool badType = m.icy || ct.indexOf("mpegurl") >= 0 || ct.indexOf("text/html") >= 0 ||
+                 ct.indexOf("text/plain") >= 0 || ct.indexOf("application/json") >= 0;
+  if (badType) return SAVE_E_UNSUPPORTED;
+  if (ct.length() && !ct.startsWith("audio/") && ct.indexOf("octet-stream") < 0 &&
+      ct != "application/ogg" && ct != "application/mp4" && ct != "video/mp4" && ct != "video/ogg") {
+    return SAVE_E_UNSUPPORTED;
+  }
+  if (m.chunked || m.contentLength <= 0) return SAVE_E_LIVE;
+  if (m.contentLength > (int)saveMaxBytes) return SAVE_E_TOO_LARGE;
+  if (m.contentLength > 0 && freeLimit > 0 && (uint64_t)m.contentLength > freeLimit) return SAVE_E_FULL;
+  return SAVE_E_OK;
+}
+bool savePrecheckCb(void *ctx, const HttpGetMeta &m) {
+  SavePrecheckCtx *c = (SavePrecheckCtx *)ctx;
+  c->code = evaluateSaveMeta(m, c->freeLimit);
+  if (c->code) return false;
+  if (m.contentLength > 0) saveProgressTotal.store((uint32_t)m.contentLength);
+  return true;
+}
+String saveUrlExt(const String &url) {
+  String path = url;
+  int q = path.indexOf('?'); if (q >= 0) path = path.substring(0, q);
+  int h = path.indexOf('#'); if (h >= 0) path = path.substring(0, h);
+  String base = sdBaseName(path);
+  String ext = sdExtLower(base);
+  String lower = ext; lower.toLowerCase();
+  if (isAudioFileName("x" + lower)) return lower;
+  return "";
+}
+String saveReasonMessage(const String &reason) {
+  if (reason == "no_source") return "Chưa có nguồn phát để lưu.";
+  if (reason == "already_on_sd") return "Bài này đã có trên thẻ SD.";
+  if (reason == "bad_scheme") return "Chỉ hỗ trợ liên kết http:// hoặc https://.";
+  if (reason == "hls_playlist") return "Luồng HLS/danh sách phát (.m3u8/.m3u/.pls) không lưu trực tiếp được.";
+  if (reason == "live") return "Không lưu được luồng trực tiếp/không rõ dung lượng.";
+  if (reason == "unsupported") return "Định dạng/nội dung không hỗ trợ lưu trực tiếp (HLS, trang web hoặc không phải audio).";
+  if (reason == "too_large") return "Tệp quá lớn (tối đa 25 MB).";
+  if (reason == "card_full") return "Thẻ SD không đủ dung lượng trống.";
+  if (reason == "network") return "Không kết nối được tới liên kết nguồn.";
+  if (reason == "http_error") return "Máy chủ nguồn trả lỗi.";
+  return "";
+}
+uint8_t evaluateSourceMetaFull(const HttpGetMeta &m, uint64_t freeLimit, String &extOut) {
+  uint8_t e = evaluateSaveMeta(m, freeLimit);
+  if (e == SAVE_E_LIVE) return e;
+  String ext = saveExtFromContentType(m.contentType);
+  if (!ext.length()) ext = extOut; // fallback URL extension provided by caller
+  if (e == SAVE_E_OK) {
+    if (!ext.length()) return SAVE_E_UNSUPPORTED;
+    extOut = ext;
+  }
+  return e;
+}
+bool probeBlockCb(void *ctx, const HttpGetMeta &m) {
+  (void)ctx; (void)m; return false;
+}
+struct SaveSinkCtx {
+  String tempPath;
+  File file;
+  bool opened = false, failed = false, canceled = false, full = false, openFailed = false;
+  uint32_t bytes = 0;
+  uint64_t freeLimit = 0;
+  bool openWrite() {
+    sdLock();
+    if (SD.exists(tempPath)) SD.remove(tempPath);
+    file = SD.open(tempPath, FILE_WRITE);
+    bool ok = (bool)file;
+    if (!ok) openFailed = true;
+    sdUnlock();
+    return ok;
+  }
+  bool write(const uint8_t *data, size_t len) {
+    if (httpCancelRequested.load()) { canceled = true; return false; }
+    if (!len) return true;
+    if ((uint64_t)bytes + len > freeLimit) { full = true; return false; }
+    if (!opened) {
+      opened = true;
+      if (!openWrite()) { failed = true; return false; }
+    }
+    if (!file) { failed = true; return false; }
+    sdLock();
+    size_t n = file.write(data, len);
+    sdUnlock();
+    if (n != len) { failed = true; return false; }
+    bytes += (uint32_t)len;
+    saveProgressBytes.store(bytes);
+    return true;
+  }
+  void closeFile() {
+    sdLock();
+    if (file) file.close();
+    sdUnlock();
+  }
+};
+bool saveSinkWriteCb(void *ctx, const uint8_t *data, size_t len) {
+  return ((SaveSinkCtx *)ctx)->write(data, len);
+}
+void saveCleanupTemp(const String &tempPath) {
+  sdLock();
+  if (tempPath.length() && SD.exists(tempPath)) SD.remove(tempPath);
+  sdUnlock();
+}
+String saveFailureMessage(uint8_t precheckCode, bool full, bool failed) {
+  if (precheckCode == SAVE_E_UNSUPPORTED) return "Định dạng/liên kết không hỗ trợ lưu trực tiếp (HLS, trang web hoặc nội dung không phải audio).";
+  if (precheckCode == SAVE_E_LIVE) return "Không lưu được luồng trực tiếp/không rõ dung lượng.";
+  if (precheckCode == SAVE_E_FULL) return "Thẻ SD không đủ dung lượng trống.";
+  if (precheckCode == SAVE_E_TOO_LARGE) return "Tệp quá lớn (tối đa 25 MB).";
+  if (full) return "Thẻ SD đã đầy trong khi đang lưu.";
+  if (failed) return "Lỗi ghi thẻ SD.";
+  return "";
+}
+
+void runSaveDownloadJob(const String &url, const String &folder, const String &finalName,
+                        const SaveRequestData &req, String &outResult, String &outError, int &outStatus) {
+  outResult = ""; outError = ""; outStatus = 200;
+  saveProgressBytes.store(0); saveProgressTotal.store(0);
+  saveLock();
+  bool saveWasCanceled = saveCancelPending.exchange(false);
+  saveUnlock();
+  if (saveWasCanceled) {
+    saveJobActive.store(false);
+    saveJobFinish(SAVE_CANCELED, "Đã hủy lưu.");
+    outError = "Đã hủy lưu"; outStatus = 499; return;
+  }
+  saveLock();
+  saveJob.phase = SAVE_RUNNING; saveJob.message = "Đang lưu...";
+  saveJob.folder = folder; saveJob.finalName = ""; saveJob.name = finalName; saveJob.url = url;
+  saveUnlock();
+  saveJobActive.store(true);
+  if (!sdReady) {
+    saveJobActive.store(false);
+    saveJobFinish(SAVE_ERROR, "Chưa gắn thẻ SD."); outError = "SD card is not mounted"; outStatus = 503; return;
+  }
+  String urlProblem = saveUrlProblem(url);
+  if (urlProblem.length()) {
+    saveJobActive.store(false);
+    String msg = urlProblem == "hls_playlist" ? String("Luồng HLS/danh sách phát không hỗ trợ lưu trực tiếp.") : String("Liên kết nguồn không hợp lệ (chỉ hỗ trợ http/https).");
+    saveJobFinish(SAVE_ERROR, msg); outError = msg; outStatus = 400; return;
+  }
+  uint64_t freeBytes = 0;
+  sdLock();
+  if (sdReady) freeBytes = sdFreeBytes();
+  sdUnlock();
+  if (freeBytes <= 131072ULL) {
+    saveJobActive.store(false);
+    saveJobFinish(SAVE_ERROR, "Thẻ SD đã đầy hoặc không đủ dung lượng trống.");
+    outError = "SD card full"; outStatus = 507; return;
+  }
+  uint64_t freeLimit = freeBytes - 65536ULL;
+  SaveSinkCtx sink; sink.tempPath = sdJoin(folder, finalName) + ".part"; sink.freeLimit = freeLimit;
+  SavePrecheckCtx pre; pre.freeLimit = freeLimit;
+  String finalPath = sdJoin(folder, finalName);
+  // Make sure a stale temp file cannot survive a previous interrupted job.
+  saveCleanupTemp(sink.tempPath);
+  int code = httpGet(url, saveSinkWriteCb, &sink, saveMaxBytes, 6000, 15000, 120000,
+                     nullptr, nullptr, savePrecheckCb, &pre);
+  sink.closeFile();
+  bool canceled = httpCancelRequested.load() || sink.canceled;
+  bool ok = (code == HTTP_CODE_OK) && !sink.failed && !sink.full && !canceled && sink.bytes > 0;
+  if (canceled) {
+    saveCleanupTemp(sink.tempPath);
+    httpCancelRequested.store(false);
+    saveJobActive.store(false);
+    saveJobFinish(SAVE_CANCELED, "Đã hủy lưu.");
+    outError = "Đã hủy lưu"; outStatus = 499; return;
+  }
+  if (!ok) {
+    saveCleanupTemp(sink.tempPath);
+    httpCancelRequested.store(false);
+    saveJobActive.store(false);
+    String msg;
+    if (code == httpErrBlocked) msg = saveFailureMessage(pre.code, false, false);
+    else if (sink.full) msg = saveFailureMessage(SAVE_E_OK, true, false);
+    else if (sink.bytes == 0 && code == HTTP_CODE_OK) msg = "Nguồn rỗng hoặc không có dữ liệu.";
+    else if (code == httpErrTooLarge) msg = "Tệp quá lớn (tối đa 25 MB).";
+    else if (code == httpErrWrite) msg = saveFailureMessage(pre.code, false, true);
+    else if (code == httpErrTimeout || code == httpErrGeneric || code == httpErrCanceled) msg = "Mất kết nối mạng khi đang tải.";
+    else if (code >= 300) msg = "Máy chủ trả lỗi HTTP " + String(code) + ".";
+    else msg = "Tải thất bại.";
+    saveJobFinish(SAVE_ERROR, msg);
+    outError = msg; outStatus = code >= 400 ? 502 : 502; return;
+  }
+  // Download complete: rename temp -> final under SD lock, then fetch/write optional .lrc.
+  bool renameOk = false, existingDir = false;
+  sdLock();
+  if (!sdReady) { renameOk = false; }
+  else if (SD.exists(finalPath) && sdIsDirectory(finalPath)) { existingDir = true; }
+  else {
+    if (req.overwrite && SD.exists(finalPath)) SD.remove(finalPath);
+    renameOk = SD.rename(sink.tempPath, finalPath);
+    if (!renameOk) { if (SD.exists(finalPath) && !req.overwrite) { /* target appeared; keep existing */ } if (SD.exists(sink.tempPath)) SD.remove(sink.tempPath); }
+  }
+  if (renameOk) pendingLibraryRescan = true;
+  sdUnlock();
+  if (!renameOk) {
+    saveCleanupTemp(sink.tempPath);
+    saveJobActive.store(false);
+    httpCancelRequested.store(false);
+    String msg = existingDir ? "Trùng tên thư mục ở đích đến." : "Không đổi tên được tệp tạm trên SD.";
+    saveJobFinish(SAVE_ERROR, msg); outError = msg; outStatus = 500; return;
+  }
+  bool lyricSaved = false;
+  bool wantLyric = req.withLyric && (req.lyricText.length() || req.lyricUrl.length());
+  if (wantLyric) {
+    String lrc = req.lyricText;
+    if (!lrc.length() && req.lyricUrl.length()) lrc = secureGet(req.lyricUrl, 16384);
+    if (lrc.length()) {
+      sdLock();
+      if (sdReady) {
+        String lrcPath = sdLrcPathFor(finalPath);
+        String lrcTemp = lrcPath + ".part";
+        if (SD.exists(lrcTemp)) SD.remove(lrcTemp);
+        File lf = SD.open(lrcTemp, FILE_WRITE);
+        if (lf) {
+          size_t total = 0;
+          const uint8_t *p = (const uint8_t *)lrc.c_str();
+          size_t len = lrc.length();
+          bool lfOk = true;
+          while (total < len) {
+            size_t chunk = len - total > 4096 ? 4096 : len - total;
+            if (lf.write(p + total, chunk) != chunk) { lfOk = false; break; }
+            total += chunk;
+          }
+          lf.close();
+          if (lfOk) {
+            if (SD.exists(lrcPath)) SD.remove(lrcPath);
+            lyricSaved = SD.rename(lrcTemp, lrcPath);
+          }
+          if (!lyricSaved && SD.exists(lrcTemp)) SD.remove(lrcTemp);
+        }
+      }
+      sdUnlock();
+    }
+  }
+  bool coverSaved = false;
+  bool wantCover = req.withCover && req.coverUrl.length();
+  if (wantCover) {
+    String coverPath = finalPath;
+    int cdot = coverPath.lastIndexOf('.');
+    if (cdot > 0) coverPath = coverPath.substring(0, cdot);
+    coverPath += ".jpg";
+    if (downloadToSd(req.coverUrl, coverPath, 2UL * 1024 * 1024, 30000) > 0) {
+      coverSaved = true;
+      String altCover = coverPath.substring(0, coverPath.length() - 4) + ".jpeg";
+      sdLock();
+      if (sdReady && SD.exists(altCover)) SD.remove(altCover);
+      sdUnlock();
+      ++coverVersion;
+    }
+  }
+  saveJobActive.store(false);
+  httpCancelRequested.store(false);
+  String msg = "Đã lưu vào SD";
+  if (wantLyric && !lyricSaved) msg += " (chưa lưu được .lrc)";
+  if (wantCover && !coverSaved) msg += " (chưa lưu được ảnh bìa)";
+  saveJobFinish(SAVE_DONE, msg, finalName, lyricSaved, coverSaved);
+  outResult = "Saved to SD: " + finalName;
+  outStatus = 200;
+}
+
+String probeSourceUrlJob(const String &url) {
+  JsonDocument doc; doc["ok"] = true; doc["url"] = url;
+  String problem = saveUrlProblem(url);
+  if (problem.length()) {
+    doc["supported"] = false; doc["reason"] = problem; doc["message"] = saveReasonMessage(problem);
+    String out; serializeJson(doc, out); return out;
+  }
+  String urlExt = saveUrlExt(url);
+  HttpGetMeta meta; int dummySink = 0;
+  int code = httpGet(url, nullptr, nullptr, 64, 6000, 6000, 12000, nullptr, &meta, probeBlockCb, nullptr);
+  uint64_t freeBytes = 0;
+  if (sdReady) { sdLock(); if (sdReady) freeBytes = sdFreeBytes(); sdUnlock(); }
+  uint64_t limit = freeBytes > 65536 ? freeBytes - 65536 : 0;
+  if (code == httpErrBlocked) {
+    String ext = urlExt;
+    uint8_t e = evaluateSourceMetaFull(meta, limit, ext);
+    doc["contentType"] = meta.contentType; doc["contentLength"] = meta.contentLength;
+    doc["chunked"] = meta.chunked; doc["ext"] = ext;
+    if (e != SAVE_E_OK) {
+      doc["supported"] = false;
+      const char *reason = e == SAVE_E_FULL ? "card_full" : e == SAVE_E_TOO_LARGE ? "too_large" :
+                           e == SAVE_E_LIVE ? "live" : "unsupported";
+      doc["reason"] = reason;
+      String msg = saveFailureMessage(e, false, false);
+      if (!msg.length()) msg = saveReasonMessage(reason);
+      doc["message"] = msg;
+    } else {
+      doc["supported"] = true; doc["reason"] = ""; doc["message"] = "";
+    }
+  } else if (code > 0) {
+    doc["supported"] = false; doc["reason"] = "http_error";
+    doc["message"] = "Máy chủ nguồn trả lỗi HTTP " + String(code) + ".";
+  } else {
+    doc["supported"] = false; doc["reason"] = "network";
+    doc["message"] = "Không kết nối được tới liên kết nguồn.";
+  }
+  String out; serializeJson(doc, out); return out;
+}
+
+
 struct HttpFileSink {
   String path;
   File file;
@@ -1717,13 +3915,18 @@ struct HttpFileSink {
   bool write(const uint8_t *data, size_t len) {
     if (!opened) {
       opened = true;
+      sdLock();
       if (SD.exists(path)) SD.remove(path);
       file = SD.open(path, FILE_WRITE);
+      sdUnlock();
       if (!file) { failed = true; return false; }
     }
     if (!file) { failed = true; return false; }
     if (!len) return true;
-    if (file.write(data, len) != len) { failed = true; return false; }
+    sdLock();
+    size_t n = file.write(data, len);
+    sdUnlock();
+    if (n != len) { failed = true; return false; }
     bytes += (uint32_t)len;
     return true;
   }
@@ -1732,36 +3935,46 @@ bool httpFileWrite(void *ctx, const uint8_t *data, size_t len) {
   return static_cast<HttpFileSink *>(ctx)->write(data, len);
 }
 
-int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint32_t timeoutMs = 120000) {
+int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint32_t timeoutMs) {
   if (!sdReady) return -1;
   String target = sdPath(path);
   String temp = target + ".part";
+  sdLock();
   if (SD.exists(temp)) SD.remove(temp);
+  sdUnlock();
   HttpFileSink sink; sink.path = temp;
   int code = httpGet(url, httpFileWrite, &sink, maxBytes, 6000, 15000, timeoutMs);
+  sdLock();
   if (sink.file) sink.file.close();
+  sdUnlock();
   bool ok = (code == HTTP_CODE_OK) && !sink.failed && sink.bytes > 0;
   if (!ok) {
+    sdLock();
     if (SD.exists(temp)) SD.remove(temp);
+    sdUnlock();
     if (code == httpErrTooLarge) return -3;
     return sink.failed ? -1 : -2;
   }
   String targetLower = target; targetLower.toLowerCase();
   if (targetLower.endsWith(".jpg") || targetLower.endsWith(".jpeg")) {
+    sdLock();
     File check = SD.open(temp, FILE_READ);
     uint8_t magic[3] = {0, 0, 0};
     bool isJpeg = check && check.read(magic, 3) == 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF;
     if (check) check.close();
     if (!isJpeg) {
       if (SD.exists(temp)) SD.remove(temp);
+      sdUnlock();
       return -4;
     }
+    sdUnlock();
   }
+  sdLock();
   if (SD.exists(target)) SD.remove(target);
-  if (!SD.rename(temp, target)) {
-    if (SD.exists(temp)) SD.remove(temp);
-    return -1;
-  }
+  bool renamed = SD.rename(temp, target);
+  if (!renamed && SD.exists(temp)) SD.remove(temp);
+  sdUnlock();
+  if (!renamed) return -1;
   return (int)sink.bytes;
 }
 
@@ -1771,7 +3984,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
 // ---------------------------------------------------------------------------
 enum WebJobType : uint8_t {
   JOB_NONE = 0, JOB_ARCHIVE, JOB_RADIO_SEARCH, JOB_AUDIUS_SEARCH,
-  JOB_DOWNLOAD, JOB_AUDIUS_PLAY, JOB_RADIO_PLAY
+  JOB_DOWNLOAD, JOB_AUDIUS_PLAY, JOB_RADIO_PLAY, JOB_SAVE, JOB_SAVE_PROBE
 };
 enum WebJobState : uint8_t { JOB_EMPTY = 0, JOB_QUEUED, JOB_RUNNING, JOB_DONE, JOB_FAILED };
 constexpr uint8_t maxWebJobs = 4;
@@ -1889,10 +4102,11 @@ void executeWebJob(uint8_t slot) {
   String result, error;
   int status = 200;
   uint8_t finalState = JOB_DONE;
-  const bool isDownload = (type == JOB_DOWNLOAD);
+  const bool isDownload = (type == JOB_DOWNLOAD || type == JOB_SAVE);
 
   if (!WiFi.isConnected()) {
     finalState = JOB_FAILED; error = "Wi-Fi is not connected"; status = 503;
+    if (type == JOB_SAVE) saveJobFinish(SAVE_ERROR, "Wi-Fi chưa kết nối.");
   } else if (type == JOB_ARCHIVE) {
     result = archiveCatalogPage(a1);
   } else if (type == JOB_RADIO_SEARCH) {
@@ -1923,7 +4137,9 @@ void executeWebJob(uint8_t slot) {
             int cdot = coverPath.lastIndexOf('.');
             if (cdot >= 0) {
               String altCover = coverPath.substring(0, cdot) + ".jpeg";
-              if (SD.exists(altCover)) SD.remove(altCover);
+              sdLock();
+              if (sdReady && SD.exists(altCover)) SD.remove(altCover);
+              sdUnlock();
             }
             ++coverVersion;
           }
@@ -1946,6 +4162,16 @@ void executeWebJob(uint8_t slot) {
         result = "Playing " + displayTitle;
       }
     }
+  } else if (type == JOB_SAVE) {
+    SaveRequestData req;
+    saveLock(); req = saveRequest; saveUnlock();
+    int saveStatus = 200;
+    runSaveDownloadJob(a1, a2, a3, req, result, error, saveStatus);
+    status = saveStatus;
+    finalState = result.length() ? JOB_DONE : JOB_FAILED;
+  } else if (type == JOB_SAVE_PROBE) {
+    result = probeSourceUrlJob(a1);
+    if (!result.length()) { finalState = JOB_FAILED; error = "Probe failed"; status = 500; }
   } else if (type == JOB_RADIO_PLAY) {
     String url = a1, name = a2, uuid = a3;
     if (uuid.length()) {
@@ -2024,6 +4250,12 @@ void startWifiPortal() {
   showAlbumArt = prefs.getBool("cover", true);
   uint8_t savedVolume = prefs.getUChar("volume", 8);
   rememberedVolume = constrain(prefs.getUChar("volmem", 8), 1, (int)maxSafeVolume);
+  ytmServerUrl = prefs.getString("ytmServer", defaultYtmServerUrl);
+  ytmServerUrl.trim();
+  while (ytmServerUrl.length() && ytmServerUrl.endsWith("/")) ytmServerUrl.remove(ytmServerUrl.length() - 1);
+  if (!(ytmServerUrl.startsWith("http://") || ytmServerUrl.startsWith("https://")) || ytmServerUrl.length() > 180) ytmServerUrl = defaultYtmServerUrl;
+  ytmActiveBase = ytmNormalizeUrl(prefs.getString("ytmActive", ""));
+  ytmPublicUrl = ytmNormalizeUrl(prefs.getString("ytmPublic", ""));
   prefs.end();
   setVolumeLevel(savedVolume, false);
   playerApEnabled = !apDisabled;
@@ -2035,7 +4267,7 @@ void startWifiPortal() {
     WiFi.begin(savedSsid.c_str(), savedPass.c_str());
     wifiConnecting = true; wifiConnectStartedAt = millis(); wifiConnectedAt = 0;
   }
-  server.on("/", HTTP_GET, [] { server.send(200, "text/html; charset=utf-8", adminPage()); });
+  server.on("/", HTTP_GET, [] { server.send_P(200, "text/html; charset=utf-8", ADMIN_PAGE_HTML); });
   server.on("/api/state", HTTP_GET, [] {
     JsonDocument state;
     bool connected = WiFi.status() == WL_CONNECTED;
@@ -2048,7 +4280,7 @@ void startWifiPortal() {
     time_t now = time(nullptr);
     if (now > 1700000000) { struct tm localTimeInfo; localtime_r(&now, &localTimeInfo); char clockText[6]; snprintf(clockText, sizeof(clockText), "%02d:%02d", localTimeInfo.tm_hour, localTimeInfo.tm_min); state["time"] = clockText; }
     state["title"] = nowTitle; state["artist"] = nowArtist;
-    state["playing"] = isPlaying; state["paused"] = paused; state["radio"] = radioMode;
+    state["playing"] = isPlaying; state["paused"] = paused; state["radio"] = radioMode; state["ytm"] = ytMusicMode;
     state["volume"] = audio.getVolume(); state["volumeMax"] = maxSafeVolume;
     state["muted"] = audio.getVolume() == 0;
     state["sd"] = sdReady; state["lyrics"] = lyricsEnabled; state["offset"] = lyricOffsetMs;
@@ -2056,6 +4288,10 @@ void startWifiPortal() {
     state["layout"] = lyricLayout; state["scroll"] = lyricScroll; state["theme"] = themeMode; state["cover"] = showAlbumArt;
     state["brightness"] = screenBrightness; state["batteryPercent"] = batteryPercent; state["batteryVolts"] = batteryVolts;
     state["trackCount"] = trackCount; state["trackIndex"] = currentTrackIndex; state["libraryVersion"] = libraryVersion; state["coverVersion"] = coverVersion.load();
+    state["trackPath"] = currentTrackPath; state["sourceUrl"] = currentSourceUrl;
+    state["ytmServer"] = ytmServerUrl;
+    state["ytmActive"] = ytmActiveBase;
+    state["ytmPublic"] = ytmPublicUrl;
     state["downloading"] = downloadBusy.load();
     JsonArray savedArray = state["saved"].to<JsonArray>();
     for (uint8_t i = 0; i < savedWifiCount; ++i) {
@@ -2177,24 +4413,51 @@ void startWifiPortal() {
       }
       queueNetAction(1, reqSsid, reqPassword);
     }
+    else if (action == "ytm_server") {
+      String value = ytmNormalizeServerInput(server.arg("value"));
+      if (!value.length()) {
+        server.send(400, "text/plain", "Invalid server IP or link"); return;
+      }
+      ytmServerUrl = value;
+      prefs.begin("cbi-player", false); prefs.putString("ytmServer", ytmServerUrl); prefs.end();
+    }
     else if (action == "url") {
       String url = server.arg("url"), name = server.arg("name");
+      String artist = server.arg("artist");
+      String saveUrl = server.arg("saveUrl");
+      String lyricUrl = server.arg("lyricUrl");
+      String coverUrl = server.arg("coverUrl");
+      artist.trim();
       if (!url.startsWith("http://") && !url.startsWith("https://")) { server.send(400, "text/plain", "Invalid stream URL"); return; }
       if (!WiFi.isConnected()) { server.send(503, "text/plain", "Wi-Fi is not connected"); return; }
-      playRadio(url, name.length() ? name : String("Radio stream"));
+      if (!(saveUrl.startsWith("http://") || saveUrl.startsWith("https://"))) saveUrl = "";
+      if (!(lyricUrl.startsWith("http://") || lyricUrl.startsWith("https://"))) lyricUrl = "";
+      if (!(coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) || coverUrl.length() > 256) coverUrl = "";
+      playRadio(url, name.length() ? name : String("YouTube Music"), saveUrl);
+      if (!isPlaying) { server.send(502, "text/plain", "Could not play stream URL"); return; }
+      currentLyricUrl = lyricUrl;
+      if (artist.length()) nowArtist = artist;
+      ytMusicMode = true;
+      requestYtmCover(coverUrl);
+      if (lyricsEnabled) requestStreamLyrics(nowTitle, nowArtist, lyricUrl);
+      dirty = true;
     }
     else { server.send(400, "text/plain", "Unknown action"); return; }
-    dirty = true; server.send(200, "text/plain", "OK");
+    dirty = true; server.send(200, "application/json", "{\"ok\":true}");
   });
   server.on("/cover", HTTP_GET, [] {
     if (downloadBusy) { server.send(503, "text/plain", "Download in progress"); return; }
     if (!sdReady || radioMode || !trackCount) { server.send(404, "text/plain", "No cover"); return; }
-    uint8_t coverIndex = (isPlaying && currentTrackIndex < trackCount) ? currentTrackIndex : selected;
+    uint8_t coverIndex = (isPlaying && !radioMode && currentTrackPath.length()) ? currentTrackIndex : selected;
     if (coverIndex >= trackCount) coverIndex = 0;
-    String path = findCoverFilePath(tracks[coverIndex]);
+    String coverTrack = (isPlaying && !radioMode && currentTrackPath.length()) ? currentTrackPath : tracks[coverIndex];
+    String path = findCoverFilePath(coverTrack);
     if (!path.length()) { server.send(404, "text/plain", "No cover"); return; }
-    File cover = SD.open(path, FILE_READ); if (!cover) { server.send(404, "text/plain", "No cover"); return; }
+    sdLock();
+    File cover = sdReady ? SD.open(path, FILE_READ) : File();
+    if (!cover) { sdUnlock(); server.send(404, "text/plain", "No cover"); return; }
     server.streamFile(cover, "image/jpeg"); cover.close();
+    sdUnlock();
   });
   server.on("/wifi-qr", HTTP_GET, [] {
     String payload = "WIFI:T:WPA;S:" + String(apSsid) + ";P:" + String(apPassword) + ";;";
@@ -2342,17 +4605,22 @@ void startWifiPortal() {
   });
   server.on("/upload", HTTP_POST,
     [] {
+      sdLock();
       if (uploadFile) uploadFile.close();
       bool sawFile = uploadSawFile;
       size_t receivedBytes = uploadBytes;
       uploadSawFile = false; uploadBytes = 0;
-      if (uploadRejected) { uploadRejected = false; uploadFailed = false; server.send(409, "text/html; charset=utf-8", simpleResultPage("Upload rejected", "A download is in progress.")); return; }
-      if (!sdReady) { uploadFailed = false; server.send(503, "text/html; charset=utf-8", simpleResultPage("Upload failed", "SD card is not available.")); return; }
-      if (!sawFile) { uploadFailed = false; server.send(400, "text/html; charset=utf-8", simpleResultPage("Upload failed", "No file received.")); return; }
+      if (uploadRejected) {
+        uploadRejected = false; uploadFailed = false; sdUnlock();
+        server.send(409, "text/html; charset=utf-8", simpleResultPage("Upload rejected", "A download is in progress.")); return;
+      }
+      if (!sdReady) { uploadFailed = false; sdUnlock(); server.send(503, "text/html; charset=utf-8", simpleResultPage("Upload failed", "SD card is not available.")); return; }
+      if (!sawFile) { uploadFailed = false; sdUnlock(); server.send(400, "text/html; charset=utf-8", simpleResultPage("Upload failed", "No file received.")); return; }
       if (uploadFailed || receivedBytes == 0) {
         uploadFailed = false;
         if (uploadTempPath.length() && SD.exists(uploadTempPath)) SD.remove(uploadTempPath);
         uploadTempPath = "";
+        sdUnlock();
         server.send(400, "text/html; charset=utf-8", simpleResultPage("Upload failed",
           receivedBytes == 0 ? "The file is empty." : "Filename invalid or extension not allowed."));
         return;
@@ -2364,6 +4632,7 @@ void startWifiPortal() {
         if (!SD.rename(uploadTempPath, finalPath)) {
           if (SD.exists(uploadTempPath)) SD.remove(uploadTempPath);
           uploadTempPath = "";
+          sdUnlock();
           server.send(500, "text/html; charset=utf-8", simpleResultPage("Upload failed", "Could not save the uploaded file."));
           return;
         }
@@ -2380,10 +4649,10 @@ void startWifiPortal() {
           }
           ++coverVersion;
         }
-        // Only new audio changes the library; .lrc/.jpg/.jpeg uploads just need a redraw/cover refresh.
         if (isAudioFileName(finalLower)) pendingLibraryRescan = true;
         uploadTempPath = "";
       }
+      sdUnlock();
       dirty = true;
       server.send(200, "text/html; charset=utf-8", simpleResultPage("Upload complete", finalPath.length() ? finalPath : String("Saved to SD.")));
     },
@@ -2396,30 +4665,38 @@ void startWifiPortal() {
         uploadRejected = false;
         if (downloadBusy) { uploadRejected = true; uploadFailed = true; uploadTempPath = ""; return; }
         if (isPlaying && !radioMode) stopTrack();
+        sdLock();
         if (uploadFile) uploadFile.close();
         uploadFailed = false;
         uploadTempPath = "";
         String name = up.filename; name.replace("\\", "/");
         int slash = name.lastIndexOf('/'); if (slash >= 0) name = name.substring(slash + 1);
-        if (!validFatFilename(name) || !isAllowedUploadName(name)) { uploadFailed = true; return; }
+        if (!validFatFilename(name) || !isAllowedUploadName(name)) { uploadFailed = true; sdUnlock(); return; }
         uploadTempPath = "/" + name + ".part";
         if (SD.exists(uploadTempPath)) SD.remove(uploadTempPath);
         uploadFile = SD.open(uploadTempPath, FILE_WRITE);
         if (!uploadFile) { uploadFailed = true; uploadTempPath = ""; }
+        sdUnlock();
       } else if (up.status == UPLOAD_FILE_WRITE) {
         if (uploadFailed) return;
+        sdLock();
         if (!uploadFile || uploadFile.write(up.buf, up.currentSize) != up.currentSize) {
           uploadFailed = true;
           if (uploadFile) uploadFile.close();
           if (uploadTempPath.length() && SD.exists(uploadTempPath)) SD.remove(uploadTempPath);
           uploadTempPath = "";
         } else uploadBytes += up.currentSize;
-      } else if (up.status == UPLOAD_FILE_END && uploadFile) {
-        uploadFile.close();
+        sdUnlock();
+      } else if (up.status == UPLOAD_FILE_END) {
+        sdLock();
+        if (uploadFile) uploadFile.close();
+        sdUnlock();
       } else if (up.status == UPLOAD_FILE_ABORTED) {
         uploadFailed = true;
+        sdLock();
         if (uploadFile) uploadFile.close();
         if (uploadTempPath.length() && SD.exists(uploadTempPath)) SD.remove(uploadTempPath);
+        sdUnlock();
         uploadTempPath = "";
       }
     });
@@ -2438,6 +4715,436 @@ void startWifiPortal() {
     if (!jobId) { downloadBusy = false; server.send(status, "text/plain", "Could not start download"); return; }
     server.sendHeader("Location", "/job?id=" + String(jobId)); server.send(303);
   });
+  // ---- Save to SD (Now Playing) ----
+  server.on("/api/save/options", HTTP_GET, [] {
+    JsonDocument doc; doc["ok"] = true;
+    bool localPlaying = !radioMode && currentTrackPath.length() > 0;
+    String url = radioMode ? (currentSaveUrl.length() ? currentSaveUrl : currentSourceUrl) : String("");
+    String lyricUrl = (radioMode && currentLyricUrl.length()) ? currentLyricUrl : String("");
+    String reason = localPlaying ? String("already_on_sd") : (url.length() ? saveUrlProblem(url) : String("no_source"));
+    bool hasLyrics = false;
+    if (radioMode) hasLyrics = currentLrcRaw.length() > 0 || lyricUrl.length() > 0;
+    else if (localPlaying) { sdLock(); if (sdReady) hasLyrics = SD.exists(lyricFilePath(currentTrackPath)); sdUnlock(); }
+    String fileName;
+    if (localPlaying) fileName = sdBaseName(currentTrackPath);
+    else {
+      String t = nowTitle; t.trim();
+      String a = nowArtist; a.trim();
+      String base;
+      if (a.length() && a != "Radio" && t.length()) base = a + " - " + t; else base = t;
+      base = sanitizeFatNamePart(base);
+      if (!base.length() || base[0] == '.') base = "audio";
+      String ext = saveUrlExt(url); if (!ext.length()) ext = ".mp3";
+      size_t maxBase = 100 > ext.length() ? (size_t)(100 - ext.length()) : 1;
+      base = utf8TruncateBytes(base, maxBase);
+      while (base.length() && (base[base.length() - 1] == ' ' || base[base.length() - 1] == '.')) base.remove(base.length() - 1);
+      if (!base.length()) base = "audio";
+      fileName = base + ext;
+    }
+    doc["title"] = nowTitle; doc["artist"] = nowArtist; doc["url"] = url;
+    doc["local"] = localPlaying; doc["alreadyOnSd"] = localPlaying;
+    doc["hasLyrics"] = hasLyrics; doc["suggestedName"] = fileName;
+    doc["lyricUrl"] = hasLyrics ? lyricUrl : String("");
+    String coverUrl = (radioMode && currentCoverUrl.length()) ? currentCoverUrl : String("");
+    doc["coverUrl"] = coverUrl;
+    doc["reason"] = reason; doc["message"] = saveReasonMessage(reason);
+    doc["radio"] = radioMode; doc["playing"] = isPlaying;
+    JsonArray recent = doc["recent"].to<JsonArray>();
+    for (uint8_t i = 0; i < recentSourceCount && i < maxRecentSources; ++i) {
+      JsonObject o = recent.add<JsonObject>();
+      o["url"] = recentSources[i].url; o["name"] = recentSources[i].name;
+    }
+    sendJsonDoc(200, doc);
+  });
+  server.on("/api/save/probe", HTTP_POST, [] {
+    String url = server.arg("url"); url.trim();
+    JsonDocument d; d["ok"] = true;
+    String problem = saveUrlProblem(url);
+    if (problem.length()) {
+      d["supported"] = false; d["pending"] = false; d["reason"] = problem; d["message"] = saveReasonMessage(problem);
+      sendJsonDoc(200, d); return;
+    }
+    if (!WiFi.isConnected()) {
+      d["supported"] = false; d["pending"] = false; d["reason"] = "network"; d["message"] = "Wi-Fi chưa kết nối.";
+      sendJsonDoc(200, d); return;
+    }
+    int status = 500;
+    int jobId = startWebJob(JOB_SAVE_PROBE, url, "", "", status);
+    if (!jobId) { sendJsonError(status, "busy", "Không bắt đầu được kiểm tra nguồn."); return; }
+    d["pending"] = true; d["id"] = jobId;
+    sendJsonDoc(202, d);
+  });
+  server.on("/api/save/probe_result", HTTP_GET, [] {
+    int id = -1;
+    if (!server.hasArg("id") || !parseNonNegIntArg(server.arg("id"), id)) { sendJsonError(400, "bad_id", "Thiếu mã kiểm tra nguồn."); return; }
+    WebJobSnapshot job;
+    if (id < 1 || !getWebJob(id, job) || job.type != JOB_SAVE_PROBE) { sendJsonError(404, "not_found", "Không tìm thấy kết quả kiểm tra."); return; }
+    if (job.state == JOB_QUEUED || job.state == JOB_RUNNING) {
+      JsonDocument d; d["ok"] = true; d["pending"] = true; sendJsonDoc(202, d); return;
+    }
+    if (job.state == JOB_DONE && job.result.length()) { server.send(200, "application/json", job.result); return; }
+    JsonDocument d; d["ok"] = true; d["supported"] = false; d["reason"] = "network";
+    d["message"] = job.error.length() ? job.error : String("Không kiểm tra được nguồn.");
+    sendJsonDoc(200, d);
+  });
+  server.on("/api/save/check", HTTP_POST, [] {
+    String filename = server.arg("filename"); filename.trim();
+    String folderRaw = server.hasArg("folder") ? server.arg("folder") : String("/");
+    String folder;
+    String lowerName = filename; lowerName.toLowerCase();
+    if (!sdNormalizePath(folderRaw, folder, true)) { sendJsonError(400, "bad_folder", "Thư mục đích không hợp lệ."); return; }
+    if (!validFatFilename(filename) || isSystemSdName(filename) || isTempSdName(filename) || !isAudioFileName(lowerName)) {
+      sendJsonError(400, "bad_name", "Tên tệp không hợp lệ hoặc không phải định dạng nhạc hỗ trợ (.mp3/.wav/.flac/.m4a/.ogg)."); return;
+    }
+    bool withLyric = server.hasArg("withLyric") && argEnabled(server.arg("withLyric"));
+    bool mounted = false, folderOk = false, audioExists = false, lrcExists = false; String actual, suggested;
+    sdLock();
+    mounted = sdReady;
+    if (mounted) {
+      folderOk = sdIsDirectory(folder);
+      if (folderOk) {
+        audioExists = sdFindEntryCI(folder, filename, &actual);
+        String lrcName = sdBaseName(sdLrcPathFor(filename));
+        lrcExists = sdFindEntryCI(folder, lrcName, nullptr);
+        suggested = sdUniqueName(folder, filename, withLyric);
+      }
+    }
+    sdUnlock();
+    JsonDocument d; d["ok"] = mounted && folderOk; d["mounted"] = mounted; d["folderOk"] = folderOk;
+    d["folder"] = folder; d["filename"] = filename;
+    d["exists"] = audioExists || (withLyric && lrcExists);
+    d["audioExists"] = audioExists; d["lrcExists"] = lrcExists; d["actual"] = actual;
+    d["suggested"] = suggested;
+    if (!mounted) { d["error"] = "sd_unmounted"; d["message"] = "Chưa gắn thẻ SD."; }
+    else if (!folderOk) { d["error"] = "no_folder"; d["message"] = "Thư mục đích không tồn tại."; }
+    sendJsonDoc(200, d);
+  });
+  server.on("/api/save/start", HTTP_POST, [] {
+    String url = server.arg("url"); url.trim();
+    String folderRaw = server.hasArg("folder") ? server.arg("folder") : String("/");
+    String filename = server.arg("filename"); filename.trim();
+    String dupe = server.hasArg("dupe") ? server.arg("dupe") : String(""); dupe.toLowerCase();
+    bool withLyricArg = server.hasArg("withLyric") && argEnabled(server.arg("withLyric"));
+    String lyricUrlArg = server.arg("lyricUrl"); lyricUrlArg.trim();
+    if (!(lyricUrlArg.startsWith("http://") || lyricUrlArg.startsWith("https://")) || lyricUrlArg.length() > 256) lyricUrlArg = "";
+    bool withCoverArg = server.hasArg("withCover") && argEnabled(server.arg("withCover"));
+    String coverUrlArg = server.arg("coverUrl"); coverUrlArg.trim();
+    if (!(coverUrlArg.startsWith("http://") || coverUrlArg.startsWith("https://")) || coverUrlArg.length() > 256) coverUrlArg = "";
+    String folder, lowerName = filename; lowerName.toLowerCase();
+    if (!sdNormalizePath(folderRaw, folder, true)) { sendJsonError(400, "bad_folder", "Thư mục đích không hợp lệ."); return; }
+    if (!validFatFilename(filename) || isSystemSdName(filename) || isTempSdName(filename) || !isAudioFileName(lowerName)) {
+      sendJsonError(400, "bad_name", "Tên tệp không hợp lệ hoặc không phải định dạng nhạc hỗ trợ."); return;
+    }
+    String urlProblem = saveUrlProblem(url);
+    if (urlProblem.length()) { sendJsonError(400, urlProblem, saveReasonMessage(urlProblem)); return; }
+    if (!WiFi.isConnected()) { sendJsonError(503, "wifi", "Wi-Fi chưa kết nối."); return; }
+    if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+    if (downloadBusy) { sendJsonError(409, "busy", "Đang có tác vụ tải xuống khác."); return; }
+    if (dupe != "" && dupe != "rename" && dupe != "overwrite") { sendJsonError(400, "bad_dupe", "Tùy chọn trùng tên không hợp lệ."); return; }
+    String finalName = filename, actual, suggested;
+    bool conflict = false, isDirTarget = false, lrcExists = false, folderOk = false;
+    uint64_t freeBytes = 0;
+    sdLock();
+    if (sdReady) {
+      folderOk = sdIsDirectory(folder);
+      if (folderOk) {
+        bool audioExists = sdFindEntryCI(folder, filename, &actual);
+        if (audioExists) isDirTarget = sdIsDirectory(sdJoin(folder, actual));
+        String lrcName = sdBaseName(sdLrcPathFor(filename));
+        lrcExists = withLyricArg && sdFindEntryCI(folder, lrcName, nullptr);
+        conflict = audioExists || lrcExists;
+        suggested = sdUniqueName(folder, filename, withLyricArg);
+        if (conflict) {
+          if (dupe == "rename") {
+            if (!suggested.length()) { sdUnlock(); sendJsonError(500, "name_failed", "Không tạo được tên thay thế."); return; }
+            finalName = suggested;
+          } else if (dupe == "overwrite") {
+            if (audioExists && isDirTarget) { sdUnlock(); sendJsonError(409, "is_dir", "Trùng tên thư mục, không thể ghi đè."); return; }
+            finalName = filename;
+          }
+        }
+        freeBytes = sdFreeBytes();
+      }
+    }
+    sdUnlock();
+    if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+    if (!folderOk) { sendJsonError(404, "no_folder", "Thư mục đích không tồn tại."); return; }
+    if (conflict && dupe == "") {
+      JsonDocument d; d["ok"] = false; d["error"] = "duplicate"; d["exists"] = true;
+      d["suggested"] = suggested; d["actual"] = actual; d["lrcExists"] = lrcExists;
+      d["isDir"] = isDirTarget; d["message"] = "Đã có tệp trên SD.";
+      sendJsonDoc(409, d); return;
+    }
+    if (freeBytes <= 131072ULL) { sendJsonError(507, "card_full", "Thẻ SD không đủ dung lượng trống."); return; }
+    bool currentRadioSource = radioMode && (url == currentSourceUrl || (currentSaveUrl.length() && url == currentSaveUrl));
+    String lyricSnapshot = (withLyricArg && currentRadioSource && currentLrcRaw.length()) ? currentLrcRaw : "";
+    saveLock();
+    saveRequest.folder = folder; saveRequest.filename = finalName;
+    saveRequest.lyricText = lyricSnapshot;
+    saveRequest.lyricUrl = withLyricArg ? lyricUrlArg : String("");
+    saveRequest.withLyric = withLyricArg && (lyricSnapshot.length() > 0 || lyricUrlArg.length() > 0);
+    saveRequest.coverUrl = withCoverArg ? coverUrlArg : String("");
+    saveRequest.withCover = withCoverArg && coverUrlArg.length() > 0;
+    saveRequest.overwrite = dupe == "overwrite";
+    saveUnlock();
+    stopLocalPlaybackForSdOp();
+    httpCancelRequested.store(false);
+    saveCancelPending.store(false);
+    downloadBusy.store(true);
+    saveJobReset(url, folder, finalName);
+    int status = 500;
+    int jobId = startWebJob(JOB_SAVE, url, folder, finalName, status);
+    if (!jobId) {
+      downloadBusy.store(false);
+      saveJobFinish(SAVE_ERROR, "Không bắt đầu được tác vụ tải.");
+      sendJsonError(status, "busy", "Không bắt đầu được tác vụ tải."); return;
+    }
+    JsonDocument d; d["ok"] = true; d["id"] = jobId; d["state"] = "queued";
+    d["filename"] = finalName; d["folder"] = folder;
+    sendJsonDoc(202, d);
+  });
+  server.on("/api/save/status", HTTP_GET, [] {
+    JsonDocument doc; doc["ok"] = true;
+    uint8_t phase = SAVE_IDLE;
+    saveLock();
+    phase = saveJob.phase;
+    doc["name"] = saveJob.name; doc["folder"] = saveJob.folder;
+    doc["finalName"] = saveJob.finalName; doc["message"] = saveJob.message;
+    doc["url"] = saveJob.url; doc["lyricSaved"] = saveJob.lyricSaved; doc["coverSaved"] = saveJob.coverSaved;
+    saveUnlock();
+    switch (phase) {
+      case SAVE_QUEUED: doc["state"] = "queued"; break;
+      case SAVE_RUNNING: doc["state"] = "running"; break;
+      case SAVE_DONE: doc["state"] = "done"; break;
+      case SAVE_ERROR: doc["state"] = "error"; break;
+      case SAVE_CANCELED: doc["state"] = "canceled"; break;
+      default: doc["state"] = "idle"; break;
+    }
+    uint32_t bytes = saveProgressBytes.load(), total = saveProgressTotal.load();
+    doc["bytes"] = bytes; doc["total"] = total;
+    doc["percent"] = total > 0 ? (bytes >= total ? 100 : (uint32_t)((uint64_t)bytes * 100ULL / total)) : 0;
+    doc["mounted"] = sdReady; doc["busy"] = downloadBusy.load();
+    sendJsonDoc(200, doc);
+  });
+  server.on("/api/save/cancel", HTTP_POST, [] {
+    uint8_t phase = SAVE_IDLE;
+    saveLock(); phase = saveJob.phase; saveUnlock();
+    if (phase == SAVE_QUEUED) saveCancelPending.store(true);
+    else if (phase == SAVE_RUNNING) httpCancelRequested.store(true);
+    JsonDocument d; d["ok"] = true; d["state"] = phase == SAVE_QUEUED ? "queued" : phase == SAVE_RUNNING ? "running" : "idle";
+    sendJsonDoc(200, d);
+  });
+
+  // ---- SD manager (Part 2 + Part 3) ----
+  server.on("/api/sd/storage", HTTP_GET, [] { apiSdStorage(); });
+  server.on("/api/sd/list", HTTP_GET, [] { apiSdList(); });
+  server.on("/api/sd/folders", HTTP_GET, [] { apiSdFolders(); });
+  server.on("/api/saved", HTTP_GET, [] { apiSavedList(); });
+  server.on("/api/sd/mkdir", HTTP_POST, [] { apiSdMkdir(); });
+  server.on("/api/sd/rename", HTTP_POST, [] { apiSdRename(); });
+  server.on("/api/sd/move", HTTP_POST, [] { apiSdMoveOrCopy(false); });
+  server.on("/api/sd/copy", HTTP_POST, [] { apiSdMoveOrCopy(true); });
+  server.on("/api/sd/delete", HTTP_POST, [] { apiSdDelete(); });
+  server.on("/api/sd/clean_temp", HTTP_POST, [] { apiSdCleanTemp(); });
+  server.on("/api/sd/preview", HTTP_GET, [] { apiSdPreview(); });
+  server.on("/api/sd/download", HTTP_GET, [] { apiSdDownloadFile(); });
+  server.on("/api/sd/play", HTTP_POST, [] {
+    if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+    if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+    String path;
+    if (!sdNormalizePath(server.arg("path"), path, false) || isProtectedSdPath(path)) {
+      sendJsonError(400, "bad_path", "Đường dẫn không hợp lệ."); return;
+    }
+    String parent = sdDirName(path), name = sdBaseName(path), actual;
+    bool exists = false, isDir = false;
+    sdLock();
+    if (sdReady) {
+      exists = sdFindEntryCI(parent, name, &actual);
+      if (exists) isDir = sdIsDirectory(sdJoin(parent, actual));
+    }
+    sdUnlock();
+    if (!exists) { sendJsonError(404, "not_found", "Không tìm thấy tệp."); return; }
+    String full = sdJoin(parent, actual), lower = actual; lower.toLowerCase();
+    if (isDir) { sendJsonError(400, "is_dir", "Đây là thư mục."); return; }
+    if (!isAudioFileName(lower)) { sendJsonError(400, "not_audio", "Tệp không phải định dạng nhạc được hỗ trợ."); return; }
+    if (!playSdFile(full)) { sendJsonError(502, "play_failed", "Không phát được tệp này."); return; }
+    JsonDocument d; d["ok"] = true; d["path"] = full; sendJsonDoc(200, d);
+  });
+  server.on("/api/sd/unmount", HTTP_POST, [] {
+    if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể ngắt thẻ."); return; }
+    stopLocalPlaybackForSdOp();
+    sdLock();
+    if (sdReady) SD.end();
+    sdReady = false; sdUserUnmounted = true; sdMountError = false;
+    trackCount = 0; selected = 0; currentTrackIndex = 0; currentTrackPath = "";
+    pendingLyricWriteCount = 0; pendingLibraryRescan = false;
+    ++libraryVersion;
+    sdUnlock();
+    JsonDocument d; d["ok"] = true; d["mounted"] = false; d["status"] = "unmounted";
+    d["message"] = "Đã ngắt thẻ an toàn."; sendJsonDoc(200, d);
+  });
+  server.on("/api/sd/remount", HTTP_POST, [] {
+    if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể gắn lại thẻ."); return; }
+    stopLocalPlaybackForSdOp();
+    sdLock();
+    if (sdReady) SD.end();
+    delay(20);
+    sdSpi.begin(Pins::sdSck, Pins::sdMiso, Pins::sdMosi, Pins::sdCs);
+    sdReady = SD.begin(Pins::sdCs, sdSpi, 10000000, "/sd", 10);
+    if (sdReady) { sdUserUnmounted = false; sdMountError = false; }
+    else {
+      sdUserUnmounted = false; sdMountError = true;
+      trackCount = 0; selected = 0; currentTrackIndex = 0; currentTrackPath = "";
+      ++libraryVersion;
+    }
+    sdUnlock();
+    if (sdReady) { pendingLibraryRescan = false; scanTracks(); }
+    JsonDocument d; d["ok"] = sdReady; d["mounted"] = sdReady; d["status"] = sdMountStatusText();
+    d["message"] = sdReady ? "Đã gắn lại thẻ SD." : "Không gắn được thẻ SD.";
+    sendJsonDoc(200, d);
+  });
+  server.on("/api/sd/rescan", HTTP_POST, [] {
+    if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+    if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
+    stopLocalPlaybackForSdOp();
+    pendingLibraryRescan = true;
+    JsonDocument d; d["ok"] = true; d["queued"] = true; sendJsonDoc(202, d);
+  });
+  server.on("/api/sd/upload", HTTP_POST,
+    [] {
+      if (sdUploadActive) {
+        sdLock();
+        if (sdUploadFile) sdUploadFile.close();
+        if (sdUploadTemp.length() && SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+        sdUnlock();
+        if (sdUploadResultCount < maxSdUploadResults) {
+          SdUploadResult &r = sdUploadResults[sdUploadResultCount++];
+          r.name = sdUploadName; r.ok = false; r.error = "Tải lên bị gián đoạn."; r.size = 0; r.path = "";
+        }
+        sdUploadActive = false;
+      }
+      JsonDocument doc;
+      JsonArray saved = doc["saved"].to<JsonArray>();
+      JsonArray errors = doc["errors"].to<JsonArray>();
+      bool anySaved = false, libChanged = false, coverChanged = false;
+      for (uint8_t i = 0; i < sdUploadResultCount; ++i) {
+        SdUploadResult &r = sdUploadResults[i];
+        if (r.ok) {
+          anySaved = true;
+          JsonObject o = saved.add<JsonObject>();
+          o["name"] = r.name; o["path"] = r.path; o["size"] = r.size;
+          String lower = r.path; lower.toLowerCase();
+          if (isAudioFileName(lower) || lower.endsWith(".lrc")) libChanged = true;
+          if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) coverChanged = true;
+        } else {
+          JsonObject o = errors.add<JsonObject>();
+          o["name"] = r.name; o["error"] = r.error;
+        }
+      }
+      doc["ok"] = anySaved && errors.size() == 0;
+      doc["savedCount"] = (int)saved.size(); doc["errorCount"] = (int)errors.size();
+      if (libChanged) pendingLibraryRescan = true;
+      if (coverChanged) ++coverVersion;
+      sdUploadResultCount = 0; sdUploadRequestActive = false;
+      sendJsonDoc(anySaved ? 200 : (errors.size() ? 400 : 200), doc);
+    },
+    [] {
+      HTTPUpload &up = server.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        if (!sdUploadRequestActive) { sdUploadRequestActive = true; sdUploadResultCount = 0; }
+        sdUploadActive = false; sdUploadFailed = true; sdUploadErr = "";
+        sdUploadTemp = ""; sdUploadFinal = ""; sdUploadName = "";
+        String clean = up.filename; clean.replace("\\", "/"); clean = sdBaseName(clean);
+        sdUploadName = clean;
+        auto recordErr = [&](const String &err) {
+          if (sdUploadResultCount < maxSdUploadResults) {
+            SdUploadResult &r = sdUploadResults[sdUploadResultCount++];
+            r.name = sdUploadName.length() ? sdUploadName : String("file");
+            r.ok = false; r.error = err; r.size = 0; r.path = "";
+          }
+        };
+        String folder;
+        bool argsOk = server.hasArg("folder") && sdNormalizePath(server.arg("folder"), folder, true) &&
+                      validFatFilename(clean) && !isSystemSdName(clean) && !isTempSdName(clean);
+        String lowerClean = clean; lowerClean.toLowerCase();
+        if (!argsOk || lowerClean.endsWith(".miss")) { recordErr("Tên tệp hoặc thư mục không hợp lệ."); return; }
+        if (downloadBusy) { recordErr("Đang tải xuống, thử lại sau."); return; }
+        stopLocalPlaybackForSdOp();
+        bool folderOk = false; uint64_t freeB = 0;
+        sdLock();
+        if (sdReady) {
+          folderOk = sdIsDirectory(folder);
+          if (folderOk) { freeB = sdFreeBytes(); sdUploadFinal = sdUniqueName(folder, clean, false); }
+        }
+        if (!folderOk) { bool mounted = sdReady; sdUnlock(); recordErr(mounted ? "Thư mục đích không tồn tại." : "Chưa gắn thẻ SD."); return; }
+        if (freeB <= 131072ULL || !sdUploadFinal.length()) { sdUnlock(); recordErr(!sdUploadFinal.length() ? "Không tạo được tên tệp." : "Thẻ SD đã đầy."); return; }
+        sdUploadFolder = folder;
+        sdUploadTemp = sdJoin(folder, sdUploadFinal) + ".part";
+        if (SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+        sdUploadFile = SD.open(sdUploadTemp, FILE_WRITE);
+        if (!sdUploadFile) { sdUnlock(); recordErr("Không mở được tệp tạm trên SD."); return; }
+        sdUploadBytes = 0; sdUploadFreeBefore = freeB; sdUploadFailed = false; sdUploadActive = true;
+        downloadBusy.store(true);
+        sdUnlock();
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (!sdUploadActive || sdUploadFailed) return;
+        size_t n = up.currentSize;
+        if (sdUploadBytes + (uint64_t)n + 65536ULL > sdUploadFreeBefore) {
+          sdUploadFailed = true; sdUploadErr = "Thẻ SD đã đầy.";
+          sdLock();
+          if (sdUploadFile) sdUploadFile.close();
+          if (sdUploadTemp.length() && SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+          sdUnlock();
+          return;
+        }
+        sdLock();
+        size_t w = sdUploadFile ? sdUploadFile.write(up.buf, n) : 0;
+        sdUnlock();
+        if (w != n) {
+          sdUploadFailed = true; sdUploadErr = "Lỗi ghi thẻ SD.";
+          sdLock();
+          if (sdUploadFile) sdUploadFile.close();
+          if (sdUploadTemp.length() && SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+          sdUnlock();
+          return;
+        }
+        sdUploadBytes += (uint64_t)n;
+      } else if (up.status == UPLOAD_FILE_END) {
+        if (!sdUploadActive) return;
+        if (!sdUploadFailed && sdUploadBytes == 0) { sdUploadFailed = true; sdUploadErr = "Tệp rỗng."; }
+        bool finalOk = false;
+        String finalPath = sdJoin(sdUploadFolder, sdUploadFinal);
+        sdLock();
+        if (sdUploadFile) sdUploadFile.close();
+        if (!sdUploadFailed) {
+          if (SD.exists(finalPath)) { sdUploadFailed = true; sdUploadErr = "Đã có tệp cùng tên."; }
+          else if (SD.rename(sdUploadTemp, finalPath)) finalOk = true;
+          else { sdUploadFailed = true; sdUploadErr = "Không lưu được tệp lên SD."; }
+        }
+        if (!finalOk && sdUploadTemp.length() && SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+        sdUnlock();
+        if (sdUploadResultCount < maxSdUploadResults) {
+          SdUploadResult &r = sdUploadResults[sdUploadResultCount++];
+          r.name = sdUploadFinal.length() ? sdUploadFinal : sdUploadName;
+          r.ok = finalOk; r.error = finalOk ? "" : (sdUploadErr.length() ? sdUploadErr : String("Tải lên thất bại."));
+          r.size = sdUploadBytes;
+          r.path = (finalOk && sdUploadFinal.length()) ? sdJoin(sdUploadFolder, sdUploadFinal) : "";
+        }
+        sdUploadActive = false; sdUploadFailed = true; sdUploadTemp = "";
+        downloadBusy.store(false);
+      } else if (up.status == UPLOAD_FILE_ABORTED) {
+        if (sdUploadActive) {
+          sdLock();
+          if (sdUploadFile) sdUploadFile.close();
+          if (sdUploadTemp.length() && SD.exists(sdUploadTemp)) SD.remove(sdUploadTemp);
+          sdUnlock();
+        }
+        sdUploadActive = false; sdUploadFailed = true; sdUploadTemp = "";
+        downloadBusy.store(false);
+        sdUploadRequestActive = false; sdUploadResultCount = 0;
+      }
+    });
+
   server.begin();
   if (MDNS.begin("music")) MDNS.addService("http", "tcp", 80);
 }
@@ -2452,9 +5159,13 @@ void playTrack(uint8_t index) {
   currentTrackIndex = selected;
   lastInput = millis();
   String trackPath = sdPath(tracks[selected]);
+  currentTrackPath = trackPath;
+  currentLrcRaw = "";
   String lyricFile = lyricFilePath(trackPath);
-  bool hasLocalLyric = SD.exists(lyricFile);
-  bool hasLyricMiss = !hasLocalLyric && SD.exists(lyricFile + ".miss");
+  sdLock();
+  bool hasLocalLyric = sdReady && SD.exists(lyricFile);
+  bool hasLyricMiss = !hasLocalLyric && sdReady && SD.exists(lyricFile + ".miss");
+  sdUnlock();
   if (hasLocalLyric) loadLyrics(trackPath);
   else lyricCount = lyricIndex = 0;
   trackStartedAt = millis(); totalPausedMs = 0;
@@ -2470,6 +5181,7 @@ void playTrack(uint8_t index) {
   if (!isPlaying) {
     // Do not leave the failed track's title/artist on screen or in the web UI.
     nowTitle = ""; nowArtist = "";
+    currentTrackPath = "";
     lyricCount = lyricIndex = 0; showLyrics = false;
     resetLocalLyricLookup();
     portENTER_CRITICAL(&metadataMux); audioEnded = false; portEXIT_CRITICAL(&metadataMux);
@@ -2484,12 +5196,64 @@ void playTrack(uint8_t index) {
   dirty = true;
 }
 
-void playRadio(const String &url, const String &name) {
-  if (!WiFi.isConnected()) return;
+bool playSdFile(const String &pathIn) {
+  if (downloadBusy || !sdReady) return false;
+  String trackPath = sdPath(pathIn);
+  int foundIndex = -1;
+  for (uint8_t i = 0; i < trackCount; ++i) {
+    if (sdPath(tracks[i]) == trackPath) { foundIndex = i; break; }
+  }
+  bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
   stopTrack();
   homeView = settingsView = radioMenuView = false;
   lastInput = millis();
+  if (foundIndex >= 0) { selected = (uint8_t)foundIndex; currentTrackIndex = (uint8_t)foundIndex; }
+  else { selected = 0; currentTrackIndex = 255; } // -1: not in tracks[], so the "Đang phát" label is not wrongly pinned to track #1
+  currentTrackPath = trackPath;
+  String lyricFile = lyricFilePath(trackPath);
+  sdLock();
+  bool hasLocalLyric = sdReady && SD.exists(lyricFile);
+  bool hasLyricMiss = !hasLocalLyric && sdReady && SD.exists(lyricFile + ".miss");
+  sdUnlock();
+  if (hasLocalLyric) loadLyrics(trackPath);
+  else lyricCount = lyricIndex = 0;
+  trackStartedAt = millis(); totalPausedMs = 0;
+  String base = sdBaseName(trackPath);
+  int dot = base.lastIndexOf('.'); if (dot >= 0) base = base.substring(0, dot);
+  int sep = base.indexOf(" - ");
+  nowArtist = sep > 0 ? base.substring(0, sep) : "";
+  nowTitle = sep > 0 ? base.substring(sep + 3) : base;
+  portENTER_CRITICAL(&metadataMux);
+  id3TitlePending = id3ArtistPending = false; id3TitleBuffer[0] = id3ArtistBuffer[0] = '\0';
+  portEXIT_CRITICAL(&metadataMux);
+  isPlaying = audio.connecttoFS(SD, trackPath.c_str());
+  paused = false; nowPlayingView = isPlaying; showLyrics = keepLyrics && isPlaying;
+  if (!isPlaying) {
+    nowTitle = ""; nowArtist = ""; currentTrackPath = "";
+    lyricCount = lyricIndex = 0; showLyrics = false;
+    resetLocalLyricLookup();
+    portENTER_CRITICAL(&metadataMux); audioEnded = false; portEXIT_CRITICAL(&metadataMux);
+  } else {
+    localLyricTrackPath = trackPath;
+    localLyricMissExists = hasLyricMiss;
+    if (!hasLocalLyric && !hasLyricMiss && lyricsEnabled) {
+      localLyricLookupPending = true;
+      localLyricWaitUntil = millis() + 450;
+    }
+  }
+  dirty = true;
+  return isPlaying;
+}
+
+void playRadio(const String &url, const String &name, const String &saveUrl) {
+  if (!WiFi.isConnected()) return;
+  stopTrack();
+  ytMusicMode = false;
+  homeView = settingsView = radioMenuView = false;
+  lastInput = millis();
+  rememberRecentSource(saveUrl.length() ? saveUrl : url, name);
   radioMode = true; nowTitle = name.length() ? name : String("Radio stream"); nowArtist = "Radio";
+  currentSourceUrl = url; currentSaveUrl = saveUrl; currentLyricUrl = ""; currentLrcRaw = "";
   lyricCount = lyricIndex = 0; showLyrics = false;
   portENTER_CRITICAL(&metadataMux);
   metadataPending = false; audioEnded = false;
@@ -2499,6 +5263,7 @@ void playRadio(const String &url, const String &name) {
   if (!isPlaying) {
     // Failed stream: do not stay in radio mode with a stale station name.
     radioMode = false; nowTitle = ""; nowArtist = "";
+    currentSourceUrl = ""; currentSaveUrl = ""; currentLyricUrl = ""; currentLrcRaw = "";
     lyricCount = lyricIndex = 0; showLyrics = false;
     portENTER_CRITICAL(&metadataMux); metadataPending = false; audioEnded = false; portEXIT_CRITICAL(&metadataMux);
   }
@@ -2520,6 +5285,7 @@ void processStreamMetadata() {
   if (newTitle == nowTitle && newArtist == nowArtist) return;
   bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
   nowTitle = newTitle; nowArtist = newArtist;
+  currentLrcRaw = "";
   lyricCount = lyricIndex = 0; showLyrics = keepLyrics;
   totalPausedMs = 0;
   trackStartedAt = millis();
@@ -2542,8 +5308,8 @@ void processLocalMetadata() {
   if (gotTitle || gotArtist) {
     dirty = true;
     if (isPlaying && !radioMode && lyricsEnabled && !lyricCount && nowTitle.length() &&
-        sdReady && !downloadBusy && !localLyricMissExists && currentTrackIndex < trackCount) {
-      String trackPath = sdPath(tracks[currentTrackIndex]);
+        sdReady && !downloadBusy && !localLyricMissExists && currentTrackPath.length()) {
+      String trackPath = sdPath(currentTrackPath);
       if (localLyricTrackPath != trackPath) {
         resetLocalLyricLookup();
         localLyricTrackPath = trackPath;
@@ -2587,11 +5353,13 @@ void scanTracks() {
   if (downloadBusy) { pendingLibraryRescan = true; return; }
   ++libraryVersion;
   trackCount = 0;
-  if (!sdReady) { selected = 0; currentTrackIndex = 0; return; }
+  sdLock();
+  if (!sdReady) { sdUnlock(); selected = 0; currentTrackIndex = 0; return; }
   File root = SD.open("/");
-  if (!root) { selected = 0; currentTrackIndex = 0; return; }
+  if (!root) { sdUnlock(); selected = 0; currentTrackIndex = 0; return; }
   scanTracksInDir(root, 0);
   root.close();
+  sdUnlock();
   std::sort(tracks, tracks + trackCount, [](const String &a, const String &b) { return a.compareTo(b) < 0; });
   if (!trackCount) { selected = 0; currentTrackIndex = 0; }
   else {
@@ -2612,7 +5380,7 @@ void drawNowPlayingTitle() {
   if (titleOverflow) gfx->print(marqueeWindowPixels(title, millis() / 300, maxTitleWidth));
   else gfx->print(utf8FitWidth(title, maxTitleWidth));
   gfx->setTextColor(uiMuted()); gfx->setCursor(8, 195);
-  String sub = nowArtist.length() ? nowArtist : (radioMode ? "Radio stream" : "Local library");
+  String sub = nowArtist.length() ? nowArtist : (ytMusicMode ? "YouTube Music" : (radioMode ? "Radio stream" : "Local library"));
   gfx->print(utf8FitWidth(sub, screenW - 16));
 }
 
@@ -2645,6 +5413,167 @@ void drawRadioMenu() {
   gfx->setCursor(8, 294); gfx->print("LEFT: back");
 }
 
+void drawYtmSearch() {
+  gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 30); gfx->print("YTMUSIC SEARCH");
+  if (ytmScreen == YTM_SCREEN_LOADING) {
+    String sub = ytmLastReqType == YTM_REQ_SEARCH && ytmLastReqQuery.length()
+      ? ("Search: " + ytmLastReqQuery) : String("Connecting / feed");
+    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 46); gfx->print(utf8FitWidth(sub, 154));
+    gfx->fillRoundRect(8, 68, 154, 160, 12, uiPanel());
+    gfx->setTextColor(uiAccent()); gfx->setCursor(22, 100); gfx->print("YTMusicServer");
+    gfx->setTextColor(uiText()); gfx->setCursor(22, 124); gfx->print("Connecting...");
+    int phase = (millis() / 250) % 4;
+    const char *spinner[] = {"|", "/", "-", "\\"};
+    gfx->setTextSize(2); gfx->setTextColor(uiAccent()); gfx->setCursor(74, 148); gfx->print(spinner[phase]);
+    gfx->setTextSize(1); gfx->setTextColor(uiMuted()); gfx->setCursor(22, 178); gfx->print("Local IP");
+    gfx->setCursor(22, 194); gfx->print("or Cloudflare");
+    gfx->setCursor(22, 210); gfx->print("auto reconnect");
+    gfx->setCursor(8, 252); gfx->print("Connecting...");
+    gfx->setCursor(8, 274); gfx->print("LEFT: cancel / home");
+    gfx->setCursor(8, 296); gfx->print("HOLD: server setup");
+    return;
+  }
+  String head;
+  if (ytmResultOk) head = ytmLastReqType == YTM_REQ_SEARCH ? ("Search: " + ytmLastReqQuery) : String("Trending now");
+  else head = ytmStatusMsg.length() ? ytmStatusMsg : String("Not connected");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 46); gfx->print(utf8FitWidth(head, 154));
+  String srv = ytmActiveBase.length() ? ytmActiveBase : String("No server");
+  if (srv.startsWith("https://")) srv = "CF: " + srv.substring(8);
+  else if (srv.startsWith("http://")) srv = srv.substring(7);
+  gfx->setCursor(8, 60); gfx->print(utf8FitWidth(srv, 154));
+  gfx->drawFastHLine(8, 67, 154, uiMuted());
+  if (!ytmTrackCount) {
+    gfx->fillRoundRect(8, 80, 154, 116, 10, uiPanel());
+    String msg = ytmResultOk ? String("No tracks found for this search.") : (ytmStatusMsg.length() ? ytmStatusMsg : String("Cannot connect to YTMusicServer."));
+    int y = 102;
+    while (msg.length() && y <= 150) {
+      String line = msg.substring(0, 18);
+      msg.remove(0, 18);
+      gfx->setTextColor(uiText()); gfx->setCursor(14, y); gfx->print(utf8FitWidth(line, 142));
+      y += 16;
+    }
+    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 252); gfx->print("SEL: retry");
+    gfx->setCursor(8, 274); gfx->print("RIGHT: new search");
+    gfx->setCursor(8, 296); gfx->print("HOLD srv  LEFT home");
+    return;
+  }
+  const uint8_t visible = 5;
+  uint16_t loadedIdx[maxYtmTracks];
+  uint8_t loadedN = ytmCollectIndices(loadedIdx, maxYtmTracks);
+  uint8_t pos = 0;
+  if (loadedN) {
+    bool found = false;
+    for (uint8_t i = 0; i < loadedN; ++i) if (loadedIdx[i] == ytmTrackSelected) { pos = i; found = true; break; }
+    if (!found) pos = 0;
+  }
+  uint8_t firstPos = pos >= visible ? pos - (visible - 1) : 0;
+  for (uint8_t row = 0; row < visible && firstPos + row < loadedN; ++row) {
+    uint16_t idx = loadedIdx[firstPos + row];
+    YtmTrack tr;
+    if (!ytmGetTrackByGlobal(idx, tr)) continue;
+    int y = 86 + row * 28;
+    bool active = idx == ytmTrackSelected;
+    if (active) gfx->fillRoundRect(5, y - 13, 160, 27, 6, uiAccent());
+    uint16_t titleColor = active ? (themeMode == 1 ? WHITE : BLACK) : uiText();
+    uint16_t artistColor = active ? (themeMode == 1 ? WHITE : BLACK) : uiMuted();
+    gfx->setTextColor(titleColor); gfx->setCursor(9, y);
+    String title = String(idx + 1) + ". " + tr.title;
+    gfx->print(utf8FitWidth(title, 152));
+    gfx->setTextColor(artistColor); gfx->setCursor(17, y + 12);
+    String sub = tr.artist.length() ? tr.artist : String("Unknown artist");
+    gfx->print(utf8FitWidth(sub, 144));
+  }
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 254); gfx->print(ytmPageLoading ? "Loading page..." : "UP/DN  SEL: play");
+  gfx->setCursor(8, 274); gfx->print("RIGHT: new search");
+  gfx->setCursor(8, 296); gfx->print("HOLD srv  LEFT home");
+}
+
+void drawYtmKeypad(const String &value, const char *title, const char *placeholder, bool serverMode) {
+  gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(6, 24); gfx->print(title);
+  gfx->fillRoundRect(6, 32, 158, 26, 6, uiPanel());
+  gfx->drawRoundRect(6, 32, 158, 26, 6, uiAccent());
+  if (value.length()) {
+    String shown = value;
+    size_t chars = utf8Count(shown);
+    if (chars > 17) shown = utf8Window(shown, chars - 17, 17);
+    gfx->setTextColor(uiText()); gfx->setCursor(11, 49);
+    gfx->print(shown); gfx->setTextColor(uiAccent()); gfx->print("_");
+  } else {
+    gfx->setTextColor(uiMuted()); gfx->setCursor(11, 49); gfx->print(placeholder);
+  }
+  const uint16_t selText = themeMode == 1 ? WHITE : BLACK;
+  const char *tokensServer[] = {"DEL", "CLEAR", "DOT", "GO"};
+  const char *tokensQuery[] = {"DEL", "SPACE", "NEXT", "GO"};
+  const char **tokens = serverMode ? tokensServer : tokensQuery;
+  for (int r = 0; r < 7; ++r) {
+    int y = 68 + r * 24;
+    if (r == 6) {
+      uint8_t selectedToken = 0;
+      for (uint8_t t = 0; t < keyboardCmdCount; ++t) if (ytmKeyCol == keyboardCmdStarts[t]) selectedToken = t;
+      int x = 6;
+      for (uint8_t t = 0; t < 4; ++t) {
+        bool active = r == ytmKeyRow && t == selectedToken;
+        int w = strlen(tokens[t]) * 8;
+        if (active) {
+          gfx->fillRoundRect(x - 2, y - 13, w + 4, 17, 4, uiAccent());
+          gfx->setTextColor(selText);
+        } else {
+          gfx->setTextColor(r == ytmKeyRow ? uiAccent() : uiMuted());
+        }
+        gfx->setCursor(x, y); gfx->print(tokens[t]);
+        x += w + 8;
+      }
+    } else {
+      gfx->setCursor(6, y);
+      gfx->setTextColor(r == ytmKeyRow ? uiAccent() : uiText());
+      String row = keyboardRows[r];
+      if (r == ytmKeyRow) {
+        row = row.substring(0, ytmKeyCol) + "[" + row.substring(ytmKeyCol, ytmKeyCol + 1) + "]" + row.substring(ytmKeyCol + 1);
+      }
+      gfx->print(row);
+    }
+  }
+  gfx->setTextColor(uiMuted()); gfx->setCursor(6, 262); gfx->print("SEL type  HOLD back");
+  gfx->setCursor(6, 286); gfx->print(serverMode ? "GO: save & connect" : "GO: run search");
+}
+
+void drawYtmKeyboard() {
+  drawYtmKeypad(ytmQueryInput, "SEARCH YTMUSIC", "Search...", false);
+}
+
+void drawYtmServerKeyboard() {
+  drawYtmKeypad(ytmServerInput, "SERVER ADDRESS", "IP or CF link", true);
+}
+
+bool drawJpegCover(const String &jpgPath, const String &memData, const char *&coverMessage) {
+  bool fromMem = memData.length() >= 3;
+  if (!fromMem && !jpgPath.length()) return false;
+  const uint8_t *buf = reinterpret_cast<const uint8_t *>(memData.c_str());
+  uint32_t buflen = memData.length();
+  uint16_t jw = 0, jh = 0;
+  JRESULT sr = fromMem ? TJpgDec.getJpgSize(&jw, &jh, buf, buflen)
+                       : TJpgDec.getFsJpgSize(&jw, &jh, jpgPath.c_str(), SD);
+  if (sr != JDR_OK || !jw || !jh) { coverMessage = "NO COVER"; return false; }
+  if (jw > 1040 || jh > 1040) { coverMessage = "COVER TOO BIG"; return false; }
+  uint8_t scale = 1;
+  while (((jw + scale - 1) / scale > 130 || (jh + scale - 1) / scale > 130) && scale < 8) scale <<= 1;
+  int dw = (jw + scale - 1) / scale, dh = (jh + scale - 1) / scale;
+  if (dw > 130 || dh > 130) { coverMessage = "COVER TOO BIG"; return false; }
+  jpgOffsetX = 20 + (130 - dw) / 2;
+  jpgOffsetY = 26 + (130 - dh) / 2;
+  TJpgDec.setJpgScale(scale);
+  JRESULT dr = fromMem ? TJpgDec.drawJpg(jpgOffsetX, jpgOffsetY, buf, buflen)
+                       : TJpgDec.drawFsJpg(jpgOffsetX, jpgOffsetY, jpgPath.c_str(), SD);
+  if (dr != JDR_OK) {
+    gfx->fillRect(20, 26, 130, 130, uiPanel());
+    coverMessage = "NO COVER";
+    return false;
+  }
+  return true;
+}
+
 void drawScreen() {
   const uint16_t bg = uiBackground();
   gfx->setFont(u8g2_font_unifont_t_vietnamese1);
@@ -2653,6 +5582,12 @@ void drawScreen() {
   if (wifiUi == WIFI_UI_SCAN) { drawWifiScan(); drawStatusBar(); dirty = false; return; }
   if (wifiUi == WIFI_UI_QR) { drawWifiQr(); drawStatusBar(true); dirty = false; return; }
   if (wifiUi == WIFI_UI_KEYBOARD) { drawKeyboard(); drawStatusBar(); dirty = false; return; }
+  if (ytmView) {
+    if (ytmScreen == YTM_SCREEN_KEYBOARD) drawYtmKeyboard();
+    else if (ytmScreen == YTM_SCREEN_SERVER_KEYBOARD) drawYtmServerKeyboard();
+    else drawYtmSearch();
+    drawStatusBar(); dirty = false; return;
+  }
   if (showLyrics && lyricCount && nowPlayingView) {
     gfx->fillScreen(bg);
     int64_t elapsedMs = (int64_t)(millis() - trackStartedAt) - (int64_t)totalPausedMs
@@ -2722,37 +5657,15 @@ void drawScreen() {
     // parts of the background spectrum ring showing around their edges.
     gfx->fillRect(20, 26, 130, 130, uiPanel());
     bool hasCover = false;
-    const char *coverMessage = radioMode ? "RADIO" : (showAlbumArt ? "NO COVER" : "ART OFF");
-    if (showAlbumArt && !radioMode && trackCount && !downloadBusy) {
-      uint8_t coverIndex = currentTrackIndex < trackCount ? currentTrackIndex : selected;
-      String jpg = findCoverFilePath(tracks[coverIndex]);
-      if (jpg.length()) {
-        uint16_t jw = 0, jh = 0;
-        if (TJpgDec.getFsJpgSize(&jw, &jh, jpg.c_str(), SD) != JDR_OK || !jw || !jh) {
-          coverMessage = "NO COVER";
-        } else if (jw > 1040 || jh > 1040) {
-          // TJpgDec supports at most 1/8 scale; larger images would exceed 130 px.
-          coverMessage = "COVER TOO BIG";
-        } else {
-          uint8_t scale = 1;
-          // TJpgDec rounds the decoded size up (ceil), so 521..523 px must
-          // already go to 1/8 instead of staying at 1/4 and decoding 131 px.
-          while (((jw + scale - 1) / scale > 130 || (jh + scale - 1) / scale > 130) && scale < 8) scale <<= 1;
-          int dw = (jw + scale - 1) / scale, dh = (jh + scale - 1) / scale;
-          if (dw <= 130 && dh <= 130) {
-            jpgOffsetX = 20 + (130 - dw) / 2;
-            jpgOffsetY = 26 + (130 - dh) / 2;
-            TJpgDec.setJpgScale(scale);
-            if (TJpgDec.drawFsJpg(jpgOffsetX, jpgOffsetY, jpg.c_str(), SD) == JDR_OK) {
-              hasCover = true;
-            } else {
-              gfx->fillRect(20, 26, 130, 130, uiPanel());
-              coverMessage = "NO COVER";
-            }
-          } else {
-            coverMessage = "COVER TOO BIG";
-          }
-        }
+    const char *coverMessage = showAlbumArt ? (ytMusicMode ? "YTMUSIC" : (radioMode ? "RADIO" : "NO COVER")) : "ART OFF";
+    if (showAlbumArt && !downloadBusy) {
+      if (ytMusicMode) {
+        if (ytmCoverJpeg.length() >= 3) hasCover = drawJpegCover("", ytmCoverJpeg, coverMessage);
+      } else if (!radioMode && trackCount) {
+        uint8_t coverIndex = currentTrackIndex < trackCount ? currentTrackIndex : selected;
+        String coverTrack = currentTrackPath.length() ? currentTrackPath : tracks[coverIndex];
+        String jpg = findCoverFilePath(coverTrack);
+        if (jpg.length()) hasCover = drawJpegCover(jpg, "", coverMessage);
       }
     }
     if (!hasCover) {
@@ -2777,7 +5690,7 @@ void drawScreen() {
     uint16_t statusColor = paused ? (themeMode == 1 ? 0x9A60 : 0xFBE0) : isPlaying ? 0x6F8A : uiMuted();
     gfx->setTextSize(1);
     gfx->setTextColor(lavender); gfx->setCursor(8, 213);
-    gfx->print(radioMode ? "RADIO" : "LOCAL");
+    gfx->print(ytMusicMode ? "YTMUSIC" : (radioMode ? "RADIO" : "LOCAL"));
     gfx->fillCircle(160, 209, 3, statusColor);
     const char *statusLabel = paused ? "PAUSED" : isPlaying ? "PLAYING" : "STOPPED";
     int16_t statusX = 154 - textPixelWidth(statusLabel);
@@ -2913,9 +5826,91 @@ void handleKey(Key k) {
     }
     dirty = true; return;
   }
+  if (ytmView) {
+    if (ytmScreen == YTM_SCREEN_LOADING) {
+      if (k == LEFT) {
+        ytmCancelRequest();
+        ytmView = false; homeView = true; ytmScreen = YTM_SCREEN_RESULTS;
+        dirty = true;
+      } else if (k == MENU) {
+        ytmCancelRequest();
+        ytmOpenServerKeyboard();
+      }
+      return;
+    }
+    if (ytmScreen == YTM_SCREEN_KEYBOARD || ytmScreen == YTM_SCREEN_SERVER_KEYBOARD) {
+      if (k == MENU) { ytmScreen = YTM_SCREEN_RESULTS; dirty = true; return; }
+      uint8_t previousRow = ytmKeyRow;
+      if (k == UP) ytmKeyRow = (ytmKeyRow + 6) % 7;
+      else if (k == DOWN) ytmKeyRow = (ytmKeyRow + 1) % 7;
+      else if (k == LEFT || k == RIGHT) {
+        if (ytmKeyRow == 6) {
+          uint8_t token = 0;
+          for (uint8_t t = 0; t < keyboardCmdCount; ++t) if (ytmKeyCol == keyboardCmdStarts[t]) token = t;
+          if (k == LEFT) token = (token + keyboardCmdCount - 1) % keyboardCmdCount;
+          else token = (token + 1) % keyboardCmdCount;
+          ytmKeyCol = keyboardCmdStarts[token];
+        } else {
+          size_t rowLen = strlen(keyboardRows[ytmKeyRow]);
+          if (k == LEFT && ytmKeyCol) --ytmKeyCol;
+          else if (k == RIGHT && ytmKeyCol + 1 < rowLen) ++ytmKeyCol;
+        }
+      } else if (k == SELECT) {
+        if (ytmScreen == YTM_SCREEN_SERVER_KEYBOARD) ytmServerKeyboardKey(); else ytmKeyboardKey();
+      }
+      if ((ytmKeyRow == 6) != (previousRow == 6)) ytmKeyCol = 0;
+      if (ytmKeyRow == 6) {
+        uint8_t token = 0;
+        for (uint8_t t = 0; t < keyboardCmdCount; ++t) if (ytmKeyCol == keyboardCmdStarts[t]) { token = t; break; }
+        ytmKeyCol = keyboardCmdStarts[token];
+      } else if (ytmKeyCol >= strlen(keyboardRows[ytmKeyRow])) {
+        ytmKeyCol = strlen(keyboardRows[ytmKeyRow]) - 1;
+      }
+      dirty = true; return;
+    }
+    if (k == LEFT) { ytmView = false; homeView = true; dirty = true; return; }
+    if (k == MENU) { ytmOpenServerKeyboard(); return; }
+    if (k == RIGHT) { ytmOpenKeyboard(); return; }
+    if (k == UP && ytmTrackCount) {
+      uint16_t loadedIdx[maxYtmTracks];
+      uint8_t loadedN = ytmCollectIndices(loadedIdx, maxYtmTracks);
+      int pos = -1;
+      for (uint8_t i = 0; i < loadedN; ++i) if (loadedIdx[i] == ytmTrackSelected) { pos = (int)i; break; }
+      if (pos > 0) {
+        ytmTrackSelected = loadedIdx[pos - 1];
+        dirty = true;
+      } else {
+        uint16_t page = ytmTrackSelected / ytmPageSize;
+        if (page > 0 && !ytmPageLoading) ytmRequestPage((uint16_t)(page - 1), true);
+      }
+      return;
+    }
+    if (k == DOWN && ytmTrackCount) {
+      uint16_t loadedIdx[maxYtmTracks];
+      uint8_t loadedN = ytmCollectIndices(loadedIdx, maxYtmTracks);
+      int pos = -1;
+      for (uint8_t i = 0; i < loadedN; ++i) if (loadedIdx[i] == ytmTrackSelected) { pos = (int)i; break; }
+      if (pos >= 0 && pos + 1 < loadedN) {
+        ytmTrackSelected = loadedIdx[pos + 1];
+        dirty = true;
+      } else {
+        uint16_t page = ytmTrackSelected / ytmPageSize;
+        YtmPage *p = ytmFindPage(page, false);
+        if (p && p->hasMore && !ytmPageLoading) ytmRequestPage((uint16_t)(page + 1), false);
+      }
+      return;
+    }
+    if (k == SELECT) {
+      if (ytmTrackCount) ytmPlaySelected();
+      else if (WiFi.isConnected()) ytmStartRequest(ytmLastReqType, ytmLastReqQuery);
+      else showUiNotice("Wi-Fi not connected");
+      return;
+    }
+    return;
+  }
   if (homeView) {
-    if (k == UP) homeSelected = (homeSelected + 2) % 3;
-    else if (k == DOWN) homeSelected = (homeSelected + 1) % 3;
+    if (k == UP) homeSelected = (homeSelected + 3) % 4;
+    else if (k == DOWN) homeSelected = (homeSelected + 1) % 4;
     else if (k == SELECT) {
       homeView = false;
       if (homeSelected == 0) {
@@ -2925,6 +5920,8 @@ void handleKey(Key k) {
         if (isPlaying && !radioMode && currentTrackIndex < trackCount) selected = currentTrackIndex;
       } else if (homeSelected == 1) {
         settingsView = false; nowPlayingView = false; radioMenuView = true; radioSelected = 0;
+      } else if (homeSelected == 2) {
+        ytmOpenView();
       } else {
         settingsPage = 0; settingsSelected = 0; settingsView = true; radioMenuView = false; nowPlayingView = false;
       }
@@ -3109,9 +6106,13 @@ void setup() {
   gfx->drawRoundRect(25, 296, 120, 8, 4, 0x7BEF);
   gfx->fillRoundRect(27, 298, 68, 4, 2, 0x07FF);
   delay(1000);
+  sdMutex = xSemaphoreCreateMutex();
+  saveMutex = xSemaphoreCreateMutex();
   sdSpi.begin(Pins::sdSck, Pins::sdMiso, Pins::sdMosi, Pins::sdCs);
   // Start conservative (10 MHz); raise only after confirming wiring/card stability.
   sdReady = SD.begin(Pins::sdCs, sdSpi, 10000000, "/sd", 10);
+  sdUserUnmounted = false;
+  sdMountError = !sdReady;
   if (sdReady) scanTracks();
   Audio::audio_info_callback = audioInfo;
   audio.setPinout(Pins::i2sBclk, Pins::i2sLrclk, Pins::i2sData);
@@ -3128,12 +6129,22 @@ void setup() {
   playbackQueue = xQueueCreate(8, sizeof(PendingRadioPlay *));
   webJobQueue = xQueueCreate(maxWebJobs, sizeof(uint8_t));
   webJobMutex = xSemaphoreCreateMutex();
+  ytmRequestQueue = xQueueCreate(3, sizeof(YtmRequest *));
+  ytmResultQueue = xQueueCreate(3, sizeof(YtmResult *));
+  ytmCoverRequestQueue = xQueueCreate(2, sizeof(YtmCoverRequest *));
+  ytmCoverResultQueue = xQueueCreate(2, sizeof(YtmCoverResult *));
   BaseType_t networkCore = uiCoreId == 1 ? 0 : 1;
   if (lyricRequestQueue && lyricResultQueue) {
     xTaskCreatePinnedToCore(lyricWorkerTask, "lyric-net", 16384, nullptr, 1, nullptr, networkCore);
   }
+  if (ytmRequestQueue && ytmResultQueue) {
+    xTaskCreatePinnedToCore(ytmWorkerTask, "ytm-net", 16384, nullptr, 1, nullptr, networkCore);
+  }
+  if (ytmCoverRequestQueue && ytmCoverResultQueue) {
+    xTaskCreatePinnedToCore(ytmCoverWorkerTask, "ytm-cover", 12288, nullptr, 1, nullptr, networkCore);
+  }
   if (playbackQueue && webJobQueue && webJobMutex) {
-    if (xTaskCreatePinnedToCore(networkWorkerTask, "web-net", 16384, nullptr, 1, nullptr, networkCore) == pdPASS) {
+    if (xTaskCreatePinnedToCore(networkWorkerTask, "web-net", 20480, nullptr, 1, nullptr, networkCore) == pdPASS) {
       networkWorkerReady = true;
     }
   }
@@ -3157,6 +6168,12 @@ void loop() {
   processLocalMetadata();
   processPendingLocalLyricLookup(nowMs);
   processLyricResults();
+  processYtmResults();
+  processYtmCoverResults();
+  if (ytmView && ytmScreen == YTM_SCREEN_LOADING && nowMs - ytmLastAnim >= 250) {
+    ytmLastAnim = nowMs;
+    dirty = true;
+  }
   if (pendingNetActionCount && (int32_t)(nowMs - pendingNetActions[0].dueAt) >= 0) {
     PendingNetAction act = pendingNetActions[0];
     for (uint8_t i = 1; i < pendingNetActionCount; ++i) pendingNetActions[i - 1] = pendingNetActions[i];
@@ -3222,7 +6239,9 @@ void loop() {
   ended = audioEnded; audioEnded = false;
   portEXIT_CRITICAL(&metadataMux);
   if (ended) {
-    if (!radioMode && trackCount > 1) {
+    if (ytMusicMode && radioMode && ytmPlayingFromList) {
+      ytmHandleTrackEnded();
+    } else if (!radioMode && trackCount > 1) {
       // playTrack() saves keepLyrics and calls stopTrack() itself; calling
       // stopTrack() here first would clear showLyrics/nowPlayingView and drop
       // the lyric screen on every automatic track change.
@@ -3239,7 +6258,7 @@ void loop() {
   // Timed lyrics auto-open after 15 s idle in Now Playing, then stay visible
   // while volume/track/pause controls are used.
   bool canShowLyrics = nowPlayingView && wifiUi == WIFI_UI_OFF && !homeView && !settingsView &&
-                       !radioMenuView && lyricsEnabled && isPlaying;
+                       !radioMenuView && !ytmView && lyricsEnabled && isPlaying;
   if (!canShowLyrics) {
     if (showLyrics) { showLyrics = false; dirty = true; }
   } else if (!showLyrics && millis() - lastInput >= 15000) {

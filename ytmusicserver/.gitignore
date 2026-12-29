@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pid
+*.log
+server_info.txt
+headers_dump.txt

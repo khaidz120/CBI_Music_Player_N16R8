@@ -2,9 +2,17 @@
 
 Firmware/design notes (v1.1.0) for the ESP32-S3 N16R8 player with 1.9-inch ST7789,
 PCM5102A, microSD and five physical buttons. The firmware is organized into
-three Home apps: **Music** (SD library), **Radio** (on-device quick presets),
-and **Settings** (Wi-Fi, display, lyrics, sound, storage, about), plus a local
-browser control page.
+four Home apps: **Music** (SD library), **Radio** (on-device quick presets),
+**YTMusic** (on-device online search and stream playback), and **Settings**
+(Wi-Fi, display, lyrics, sound, storage, about), plus a local browser control
+page.
+
+## YTMusicServer đi kèm
+
+Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm trong
+[`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
+Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
+kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
 ## GPIO map
 
@@ -82,7 +90,7 @@ portable operation.
   button emits a short press on release, and emits a long-press event after
   850 ms, so holding SELECT never triggers play/pause/play before navigating.
   UI redraws are dirty-driven at about 30 FPS; I2S uses DMA.
-- **Home** has Music, Radio and Settings. **Music** always opens the SD library
+- **Home** has Music, Radio, YTMusic and Settings. **Music** always opens the SD library
   (even when a track is already playing; it highlights the active local track)
   and scans recursively up to 3 folder levels, supporting `.mp3`, `.wav`,
   `.flac`, `.m4a` and `.ogg` (decoder support depends on format/sample rate;
@@ -100,8 +108,40 @@ portable operation.
   web page.
 - **Radio**: Home → Radio lists quick presets on-device (SomaFM Groove Salad,
   Secret Agent, Left Coast 70s, Radio Paradise, SmoothLounge). Radio streams
-  and Audius tracks can also be started from the browser dashboard. The
-  stream-title/artist metadata (ICY/ID3) is parsed and shown on Now Playing.
+  and YouTube Music tracks (via YTMusicServer) can also be started from the
+  browser dashboard. The stream-title/artist metadata (ICY/ID3) is parsed and
+  shown on Now Playing.
+- **YTMusic on-device search**: Home → YTMusic connects to YTMusicServer
+  automatically: a custom configured `ytmServer` URL is tried first, otherwise
+  it broadcasts a `YTMUSRV?` UDP probe on port 8766 and falls back through the
+  last active URL, the configured NVS `ytmServer` URL, the persisted Cloudflare
+  `publicUrl`, and `http://192.168.0.5:8765`. `/api/status` is verified before
+  loading `/api/feed?tab=trending&page=0&limit=10&meta=1`; the working base URL
+  and server-reported public URL are persisted in NVS (`ytmActive`,
+  `ytmPublic`). Results are paginated 10 tracks per page and only **3 pages
+  (30 tracks) stay in RAM** at a time. Pressing Down on the last loaded track
+  fetches the next page automatically (`page=1,2,...`), evicting the page
+  farthest from the current selection; pressing Up at the top fetches the
+  previous page, reusing it from RAM instantly when it is still cached.
+  Playing a track automatically advances to the next track when it ends
+  (loading the next page when needed), and if the stream stops around the
+  middle of the track it reloads the same track from 0 s up to 2 times before
+  moving on. Results can be browsed with Up/Down and played with Select.
+  `RIGHT` opens the on-device search keyboard (same 7-row keypad, `GO` runs
+  `/api/search?q=...&limit=10&page=0&meta=1`); `LEFT` returns Home. Holding
+  Select on the loading/results screen opens
+  **SERVER ADDRESS** to enter an IP or Cloudflare link (pre-filled with the
+  current `ytmServer` value; `DEL`, `CLEAR`, `DOT`, `GO`; `GO` saves to NVS and
+  reconnects). Bare `192.168.0.5` becomes `http://192.168.0.5:8765`, while a
+  bare `….trycloudflare.com` host becomes `https://….trycloudflare.com`.
+  Playing a result streams `/stream/<id>.mp3`, sets title/artist for Now
+  Playing, requests `/lyrics/<id>.lrc` first (falling back to LRCLIB), and
+  downloads `/cover/<id>.jpg?size=256` on a dedicated `ytm-cover` worker task
+  so the cover appears in the Now Playing art box once fetched (JPEG stays in
+  RAM while playing; the placeholder shows `YTMUSIC` until then or if the
+  cover is unavailable). Cloudflare Quick Tunnel URLs still change when the server restarts,
+  so the last `publicUrl` is only a fallback until the device can refresh it
+  from `/api/status` on the LAN.
 - **Lyrics**: Up/Down, Left/Right and Select keep working while timed lyrics
   are visible. Timed LRC appears after 15 seconds without input when available
   in Now Playing; changing local tracks while lyrics are visible keeps the
@@ -138,7 +178,39 @@ portable operation.
   (STA or AP), free heap, free PSRAM, headphone-detect state and AP state.
   Brightness cycles through 20–100 % on-device; the web slider is limited to
   5–100 % so the panel cannot be left completely black.
-- The browser dashboard polls `/api/state` every 3 seconds and fetches
+- **Tìm nhạc trực tuyến (YTMusicServer)**: the browser dashboard's search card
+  queries a YTMusicServer instance directly from the browser (CORS enabled):
+  `/api/feed?tab=trending|vpop|usuk|lofi|ballad|remix&page=N&limit=20&meta=1`
+  for suggestions and `/api/search?q=...&tab=<category>&page=N&limit=20&meta=1`
+  for free-text search. A **Trang tiếp theo →** button appears while the server
+  reports `hasMore`. Clicking a category chip while the search box still has a
+  query re-searches that query inside the chosen category instead of replacing
+  it with the generic trending feed (V-Pop → `vpop`, US-UK → `us-uk`, Lo-Fi →
+  `lofi`, Ballad → `ballad`, Remix → `remix`). The server's built-in Web UI
+  has the same next-page button, category-aware search and auto-next playback.
+  Results show cover art, title, artist, album and duration. **Phát** sends the track's stream URL to
+  the player (`/api/control` action `url`, with `name`, `artist`, `saveUrl`,
+  `lyricUrl` and `coverUrl`, so the TFT Now Playing also downloads and shows
+  the cover); **Lưu SD** opens the existing Save sheet pointed at the server's
+  `/download/<id>.mp3` URL (which has `Content-Length`) and passes `lyricUrl`
+  plus `coverUrl`; the sheet offers **Lưu kèm lời bài hát .lrc** and **Lưu kèm
+  ảnh bìa .jpg** options, and the firmware stores `<name>.jpg` (validated as
+  JPEG, max 2 MB) beside the MP3. `/api/save/options` also exposes `coverUrl`
+  for a currently playing YTMusic stream. For YTMusic playback from the
+  dashboard, a state poll notices when the ESP32 stream ends and automatically
+  sends the next track from the loaded list (or loads the next page first).
+  The server URL defaults to `http://192.168.0.5:8765` and can be changed
+  in the card's open **Kết nối máy chủ (IP / Cloudflare)** section: enter a LAN
+  IP (`192.168.0.5`, `192.168.0.5:8765`) or paste a Cloudflare link
+  (`https://….trycloudflare.com`). Both the browser and firmware normalize
+  bare IPs/hosts to `http://`/`https://` (adding `:8765` for LAN hosts) before
+  saving; the value is persisted in NVS as `ytmServer` via `/api/control`
+  action `ytm_server` and shared with the TFT server screen, while `/api/state`
+  reports `ytmServer` plus the TFT-discovered `ytmActive`/`ytmPublic` URLs.
+  A Quick Tunnel URL also works when the browser is away from the LAN, but
+  changes each time the tunnel restarts. Legacy `/audius`, `/radio`,
+  `/catalog` routes remain available.
+- The browser dashboard polls `/api/state` every 1.5 seconds and fetches
   `/api/tracks` only when `libraryVersion` or `trackCount` changes, preserving
   scroll position and focused controls while dragging. Admin/status text is
   UTF-8; catalog, radio and Audius result pages include UTF-8 charset/meta
@@ -149,24 +221,124 @@ portable operation.
   submitted to `/download` or `/api/download` must start with `https://`; only
   redirect targets may switch to `http://`. HTTP downloads/searches follow
   manual redirects and decode `Transfer-Encoding: chunked`.
-- MP3/WAV/FLAC/M4A/OGG playback from SD, online MP3/AAC streams, Audius,
-  Radio Browser, SomaFM, Radio Paradise and SmoothLounge are integrated. HLS
-  playlist links may be catalogued but decoder compatibility depends on stream
-  details.
+- MP3/WAV/FLAC/M4A/OGG playback from SD, online MP3/AAC streams, YouTube
+  Music (via YTMusicServer), Audius, Radio Browser, SomaFM, Radio Paradise and
+  SmoothLounge are integrated. HLS playlist links may be catalogued but
+  decoder compatibility depends on stream details.
 - ESP32-S3 does not support Bluetooth Classic A2DP. Use an external transmitter
   if Bluetooth headphone output is required.
+
+## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.1.0)
+
+The single offline web page (`/`, stored in flash as `PROGMEM` `ADMIN_PAGE_HTML`
+in `src/web_ui.h`; inline CSS/JS/SVG only, no CDN or external fonts) keeps the
+original control cards in the **Điều khiển** tab and adds two touch-first areas:
+
+- **Save to SD (Now Playing / Đang phát)**: the SD-download icon opens a bottom
+  sheet with the current source (or `Đã có trên SD` lock when a local track is
+  playing), up to 6 quick recent online sources, and editable FAT32-safe
+  filename (prefilled from `Artist - Title`, extension guessed from URL/HTTP
+  `Content-Type`). Destination folder is chosen from real SD folders. If the
+  source has cached lyrics, `Lưu kèm lời bài hát .lrc (nếu có)` is checked by
+  default and written next to the audio with the same basename. Before download
+  the UI probes the link (HTTP HEAD/GET metadata), then checks SD mount, folder
+  and duplicates. Duplicate names offer `Hủy` / `Đổi tên tự động (_1, _2…)` /
+  `Ghi đè`. Confirming pushes one job through the existing `webJobQueue`
+  (`JOB_SAVE`) using the new `src/main.cpp` network path: 4 KB buffered HTTP
+  read → temp `.part` on SD → rename only on 100 % success. Network errors or
+  cancel remove the temp file. The control card and sheet poll
+  `/api/save/status` for `Lưu SD → Đang lưu X% (Hủy) → Đã lưu / Lỗi` and refresh
+  the SD library, folder list and saved-music badge automatically after save.
+- **Saved music (Nhạc đã lưu)**: the SD+notes icon (with optional count badge)
+  opens a slide-in drawer without interrupting playback. It walks the SD card
+  for firmware-supported audio (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`), shows
+  folder/size and a `.lrc` badge, with filename search and folder filter chips.
+  Tap plays immediately (`/api/sd/play`); the per-item `⋮` menu offers Play now,
+  preview `.lrc`, open the folder in **Quản lý SD**, and Delete (with a checkbox
+  to delete the matching `.lrc`). Empty states offer `Gắn lại SD`. The firmware
+  has no play queue, so queue actions are intentionally omitted.
+- **Quản lý SD** tab: storage card (mount status `Đã gắn`/`Chưa gắn`/`Lỗi`,
+  used/total bar, free space, counts of folders/audio/`.lrc`, safe
+  `Ngắt an toàn (Unmount)` and `Gắn lại (Remount)`), horizontally scrollable
+  filter chips (`Tất cả | Nhạc | Lời (.lrc) | Thư mục | Tệp tạm (.part/.tmp) |
+  Khác`), breadcrumb + Up, search, sort (name, size, type, newest by SD
+  timestamp), list/grid toggle, and pagination (`48` items per page, `Tải thêm`).
+  Per-type inline SVG icons, size/child count and badges. Tapping a folder opens
+  it; tapping audio plays it immediately; `.lrc`/`.txt` files under 64 KB open a
+  read-only preview; other files show info. `⋮` context actions: Play now (audio),
+  Download to phone (streamed in 4 KB chunks), Rename (extension enforced;
+  offers to rename the matching `.lrc`), Move (folder picker), Copy (buffered in
+  4 KB, checks free space, temp `.part` then rename), Info (path, size, format),
+  Delete (confirmation; asks to delete matching `.lrc`; deleting the current
+  track stops playback). `Chọn`/long-press enters multi-select with a sticky bar
+  (Chọn tất cả, Bỏ chọn, Di chuyển, Xóa). FAB (+): create folder, upload files
+  from phone (multi-file streaming multipart directly to SD via WebServer upload
+  callbacks → `.part` → rename, never buffering the whole file; per-file percent
+  progress and Cancel), clean temp files (`.part`/`.tmp`), rescan library.
+
+### New HTTP APIs (`src/main.cpp`)
+
+- Save flow: `GET /api/save/options`, `POST /api/save/probe`,
+  `GET /api/save/probe_result?id=`, `POST /api/save/check`,
+  `POST /api/save/start` (`url`, `folder`, `filename`, `dupe`,
+  `withLyric`), `GET /api/save/status`, `POST /api/save/cancel`.
+- Saved library: `GET /api/saved?q=&folder=`.
+- SD manager: `GET /api/sd/storage`, `GET /api/sd/list`
+  (`path`, `filter`, `sort`, `order`, `q`, `offset`, `limit` ≤ 50),
+  `GET /api/sd/folders?exclude=`, `GET /api/sd/preview?path=`,
+  `GET /api/sd/download?path=`, `POST /api/sd/mkdir`, `POST /api/sd/rename`,
+  `POST /api/sd/move`, `POST /api/sd/copy`, `POST /api/sd/delete`,
+  `POST /api/sd/clean_temp`, `POST /api/sd/play`, `POST /api/sd/unmount`,
+  `POST /api/sd/remount`, `POST /api/sd/rescan`, `POST /api/sd/upload?folder=`.
+- `/api/state` now also returns `trackPath` and `sourceUrl` so the UI can show
+  the SD file and detect an online source eligible for saving.
+
+### Safety and limits
+
+- All SD paths go through `sdNormalizePath()`: rejects `..`, `\`, NUL bytes,
+  empty/dot segments, system names (`.`, hidden names, `System Volume
+  Information`, `wifi.txt`, `wifi.json`, `config.json`, `settings.json`,
+  `cbi-config.json`, `cbi-player.json`), overlong paths and FAT32-illegal
+  characters. Those system files are hidden from listings and protected from
+  rename/move/copy/delete/overwrite. Moving/copying a folder into itself or its
+  own subfolder is refused (`into_self`); same-card moves use direct `rename`.
+- SD access is serialized with the `sdMutex` semaphore; metadata/status use
+  `saveMutex`. Mutating SD operations and save jobs are mutually exclusive with
+  `downloadBusy` (HTTP 409 when busy); uploads/renames/deletes/save jobs stop
+  local SD playback first so I2S reads are not corrupted. `webJobQueue` still
+  has `maxWebJobs = 4`; only one download/save job runs at a time.
+- **Not directly saveable**: HLS/playlist links (`.m3u8`, `.m3u`, `.pls`),
+  live/ICY streams, `text/html`, JSON, non-audio content types, unknown-length
+  non-chunked responses, files over 25 MB, unsupported/wrong schemes and
+  sources when Wi-Fi is disconnected. Probe returns a clear reason and locks the
+  save button. Note that a remote server may ignore a range/HEAD request and
+  send metadata only until the probe closes the connection.
+- Uploads/copies write through `.part` and rename on completion; copies check
+  free space and preserve at least 64 KB headroom. Deleting/cleaning asks for
+  confirmation; temp files are limited to `.part`/`.tmp`.
+- Saved-music results are capped (300 tracks / 2000 visited entries / depth 6);
+  SD listing walks one folder per page; storage stats walk capped at 2000
+  entries / depth 7. Preview only supports `.lrc`/`.txt` below 64 KB.
+- All UI assets are inline and offline-friendly: no CDN, external font, JS or
+  CSS. The page is stored as a PROGMEM raw string and served with `send_P`.
 
 ## Tasks and current limitations
 
 Audio, UI, and WebServer state have a single main-loop owner, while Wi-Fi, LwIP,
-the lyric-lookup worker (`lyricWorkerTask`), and the web network worker
+the lyric-lookup worker (`lyricWorkerTask`), the YTMusic search/discovery
+worker (`ytmWorkerTask`), and the web network worker
 (`networkWorkerTask`) run in separate FreeRTOS tasks. Remote catalog searches
 (Internet Archive capped at 4 results/20 s and 128 KB metadata per item, Radio
 Browser, Audius), Audius/Radio stream resolution, and `/download` /
 `/api/download` run asynchronously through `webJobQueue` (`maxWebJobs = 4`)
 and report progress via `/job` and `/api/job`, marshaling playback commands
-back to the main loop over `playbackQueue`. Only `/preset`, `/radio/custom`, and
-`/api/control?action=url` call `playRadio()` directly on the web handler.
+back to the main loop over `playbackQueue`. YTMusicServer search/feed requests
+are made by the browser dashboard directly, and by the ESP32's `ytmWorkerTask`
+for the on-device YTMusic screen; the selected stream, SD save download and
+optional `.lrc` fetch pass through the firmware. Only `/preset`,
+`/radio/custom`, `/api/control?action=url`, and the TFT YTMusic result
+selection call `playRadio()`; the web handlers run from the main loop, while
+asynchronous resolution jobs post playback commands through `playbackQueue`.
 Running multiple concurrent TLS connections (stream + lyric worker + web
 worker) increases internal DRAM pressure, so only one SD download is permitted
 at a time (`downloadBusy`).
