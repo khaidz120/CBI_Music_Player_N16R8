@@ -16,39 +16,40 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
 ## Thay đổi từ v1.1.0 lên v1.2.0
 
-### Đã thêm
-- **Firmware ESP32-S3:** màn hình YTMusic trên TFT (tự dò server LAN/Cloudflare,
-  tìm kiếm bằng bàn phím trên thiết bị, phân trang 10 bài/trang, cache 3 trang
-  trong RAM, tự chuyển bài, tự phát lại khi stream dừng giữa bài, bàn phím nhập
-  địa chỉ server), tải và hiển thị ảnh bìa YTMusic ở Now Playing, lưu kèm ảnh
-  bìa `.jpg` và lời `.lrc` khi tải nhạc về SD.
-- **Web UI nhúng:** toàn bộ giao diện offline trong `src/web_ui.h` với thẻ
-  **Tìm nhạc trực tuyến** (YTMusicServer, phân trang **Trang tiếp theo →**, tìm
-  theo danh mục, tự động chuyển bài), **Lưu vào SD**, **Nhạc đã lưu** và
-  **Quản lý SD**.
-- **API HTTP mới:** 24 endpoint mới cho lưu SD (`/api/save/*`), nhạc đã lưu
+### Đổi nguồn nhạc trực tuyến
+- Chuyển nguồn nhạc trực tuyến sang **YTMusicServer** riêng, đóng gói trong
+  [`ytmusicserver/`](ytmusicserver/): tự dò server trong LAN bằng UDP cổng 8766
+  hoặc dùng URL Cloudflare, cấu hình dùng chung `ytmServer` giữa TFT và Web UI.
+- YTMusicServer cung cấp feed/search theo 6 danh mục, phân trang, ảnh bìa JPEG,
+  lời bài hát `.lrc`, stream và tải MP3.
+
+### Tối ưu
+- **TFT:** 10 bài/trang, chỉ giữ **3 trang (30 bài) trong RAM**; cuộn xuống cuối
+  tự tải trang tiếp theo, cuộn lên đầu dùng lại trang cũ trong RAM; tự chuyển
+  bài khi hết bài và tự phát lại bài đang phát nếu stream dừng giữa bài.
+- **Web UI:** phân trang **Trang tiếp theo →** (20 bài/trang), tìm lại theo danh
+  mục đang chọn khi còn từ khóa, tự chuyển bài khi stream kết thúc; poll
+  `/api/state` mỗi 1,5 giây và chỉ tải lại `/api/tracks` khi thư viện thay đổi.
+- **YTMusicServer:** chỉ tải đúng số bài cần cho từng trang, timeout
+  `ytmusicapi` và tự fallback sang `yt-dlp`, ưu tiên IP LAN (`wlan`/`eth`) để
+  tránh IP VPN/tun, cache kết quả tìm kiếm/ảnh bìa/lời.
+- **Thẻ SD:** thao tác ghi/đọc được tuần tự hóa; lưu và sao chép qua tệp tạm
+  `.part` rồi đổi tên; dọn tệp tạm và giải phóng bộ nhớ UI tốt hơn.
+
+### Thêm
+- **TFT YTMusic:** tự dò/kết nối lại server, bàn phím tìm kiếm và bàn phím
+  **SERVER ADDRESS** (IP/Cloudflare), tự động phát tiếp, tải ảnh bìa
+  `/cover/<id>.jpg?size=256` hiển thị ở Now Playing, lưu kèm `.jpg` và `.lrc`.
+- **Web UI:** thẻ **Tìm nhạc trực tuyến** (YTMusicServer), **Lưu vào SD**,
+  **Nhạc đã lưu** và **Quản lý SD**; giao diện offline trong `src/web_ui.h`.
+- **API HTTP:** thêm 24 endpoint cho lưu SD (`/api/save/*`), nhạc đã lưu
   (`/api/saved`) và quản lý SD (`/api/sd/*`); `/api/state` bổ sung `ytmServer`,
   `ytmActive`, `ytmPublic`, `ytm`, `trackPath`, `sourceUrl`.
-- **YTMusicServer v1.2.0:** đóng gói mã nguồn trong [`ytmusicserver/`](ytmusicserver/)
-  gồm API feed/search phân trang (`page`, `limit`, `meta=1`, `hasMore`), tìm
-  kiếm theo danh mục, Web UI có nút trang tiếp theo và tự động chuyển bài, ảnh
-  bìa JPEG, lyrics `.lrc`, stream/download MP3, UDP discovery, Cloudflare
-  Tunnel, timeout `ytmusicapi` + fallback `yt-dlp`.
-- **Tài liệu & tên dự án:** README tiếng Việt đầy đủ; repo đổi tên thành
-  `music-esp32-s3`; phiên bản firmware và server nâng lên `1.2.0`.
-
-### Đã loại bỏ
-- Hàm `adminPage()` sinh trang HTML đơn giản trực tiếp trong `src/main.cpp`
-  (được thay bằng trang offline đầy đủ `ADMIN_PAGE_HTML` trong `src/web_ui.h`).
-- Mục **Thăm dò nguồn trực tuyến (2026-12-21)** khỏi README.
-- Không xóa HTTP endpoint cũ nào; toàn bộ 23 endpoint của v1.1.0 vẫn được giữ
-  (tổng cộng 47 endpoint sau khi thêm 24 endpoint mới).
-
-### Giữ nguyên / tương thích ngược
-- Các đường dẫn `/download`, `/api/download`, `/api/job`, `/radio`, `/catalog`,
-  `/audius`, `/presets`, `/cover`, `/wifi-qr` vẫn hoạt động.
-- UDP discovery vẫn nhận cả `YTMUSRV?` và `YTSRV?`; API feed/search không có
-  `meta=1` vẫn trả về mảng JSON như bản cũ.
+- **YTMusicServer v1.2.0:** Web UI có nút trang tiếp theo, tìm theo danh mục,
+  tự chuyển bài/tự phát lại, kèm hướng dẫn đầy đủ tại
+  [`ytmusicserver/README.md`](ytmusicserver/README.md).
+- **Phiên bản & tài liệu:** firmware và server nâng lên `1.2.0`; README tiếng
+  Việt đầy đủ.
 
 ## Sơ đồ GPIO
 
@@ -142,9 +143,8 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
   1/8 và làm tròn lên kích thước; ảnh lớn hơn hiển thị `COVER TOO BIG`, ảnh
   521–1040 px tự chuyển sang tỉ lệ 1/8, còn ~66–130 px), có thể tắt trong
   Settings hoặc trên trang web.
-- **Radio**: Home → Radio liệt kê các kênh nghe nhanh ngay trên thiết bị (SomaFM
-  Groove Salad, Secret Agent, Left Coast 70s, Radio Paradise, SmoothLounge).
-  Stream radio và bài YouTube Music (qua YTMusicServer) cũng có thể phát từ
+- **Radio**: Home → Radio liệt kê các kênh nghe nhanh cấu hình sẵn trên thiết
+  bị. Stream radio và bài YouTube Music (qua YTMusicServer) cũng có thể phát từ
   trang điều khiển bằng trình duyệt. Metadata tên bài/nghệ sĩ của stream (ICY/ID3)
   được phân tích và hiển thị ở Now Playing.
 - **Tìm kiếm YTMusic trên thiết bị**: Home → YTMusic tự kết nối tới YTMusicServer:
@@ -236,11 +236,11 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
   `ytm_server` và dùng chung với màn hình server trên TFT, còn `/api/state` báo
   `ytmServer` cùng các URL `ytmActive`/`ytmPublic` do TFT phát hiện được. URL
   Quick Tunnel cũng hoạt động khi trình duyệt ở ngoài LAN, nhưng đổi mỗi lần
-  tunnel khởi động lại. Các route cũ `/audius`, `/radio`, `/catalog` vẫn còn.
+  tunnel khởi động lại.
 - Trang điều khiển bằng trình duyệt poll `/api/state` mỗi 1,5 giây và chỉ lấy
   `/api/tracks` khi `libraryVersion` hoặc `trackCount` thay đổi, giữ nguyên vị
-  trí cuộn và control đang focus trong lúc kéo. Văn bản admin/trạng thái dùng
-  UTF-8; các trang kết quả catalog, radio và Audius có thẻ charset/meta UTF-8.
+  trí cuộn và control đang focus trong lúc kéo. Văn bản admin/trạng thái và các
+  trang kết quả dùng UTF-8.
   Tải lên bị giới hạn ở phần mở rộng âm thanh/lời/bìa cho phép và tên tệp an
   toàn FAT32, được dọn sạch khi lỗi; tải xuống giới hạn 25 MB (ảnh bìa 2 MB,
   kiểm tra magic bytes JPEG), chạy lần lượt qua `/api/download` + `/api/job`,
@@ -248,10 +248,9 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
   bắt đầu bằng `https://`; chỉ URL đích chuyển hướng mới được chuyển sang
   `http://`. Tải xuống/tìm kiếm HTTP tự xử lý chuyển hướng thủ công và giải mã
   `Transfer-Encoding: chunked`.
-- Phát MP3/WAV/FLAC/M4A/OGG từ thẻ SD, stream MP3/AAC trực tuyến, YouTube Music
-  (qua YTMusicServer), Audius, Radio Browser, SomaFM, Radio Paradise và
-  SmoothLounge đều được tích hợp. Link playlist HLS có thể được đưa vào catalog
-  nhưng khả năng giải mã phụ thuộc chi tiết stream.
+- Phát MP3/WAV/FLAC/M4A/OGG từ thẻ SD, stream radio và YouTube Music (qua
+  YTMusicServer) được tích hợp; khả năng giải mã stream phụ thuộc định dạng và
+  tần số lấy mẫu của nguồn phát.
 - ESP32-S3 không hỗ trợ Bluetooth Classic A2DP. Cần dùng bộ truyền ngoài nếu
   muốn nghe qua tai nghe Bluetooth.
 
@@ -357,20 +356,19 @@ vực tối ưu cho cảm ứng:
 
 Âm thanh, UI và trạng thái WebServer có một chủ sở hữu duy nhất là vòng lặp chính,
 trong khi Wi-Fi, LwIP, worker tra lời bài hát (`lyricWorkerTask`), worker
-tìm/dò YTMusic (`ytmWorkerTask`), và worker mạng web (`networkWorkerTask`) chạy
-trong các task FreeRTOS riêng. Tìm kiếm catalog từ xa (Internet Archive giới hạn
-4 kết quả/20 giây và 128 KB metadata mỗi mục; Radio Browser, Audius), phân giải
-stream Audius/Radio, và `/download` / `/api/download` chạy bất đồng bộ qua
-`webJobQueue` (`maxWebJobs = 4`) và báo tiến trình qua `/job` và `/api/job`,
-chuyển các lệnh phát về vòng lặp chính qua `playbackQueue`. Các yêu cầu
-search/feed tới YTMusicServer được thực hiện trực tiếp bởi trang điều khiển
-trình duyệt, và bởi `ytmWorkerTask` của ESP32 cho màn hình YTMusic trên thiết
-bị; stream đã chọn, tải lưu vào SD và tải `.lrc` tùy chọn đi qua firmware. Chỉ
-`/preset`, `/radio/custom`, `/api/control?action=url`, và lựa chọn kết quả
-YTMusic trên TFT gọi `playRadio()`; các handler web chạy từ vòng lặp chính,
-trong khi job phân giải bất đồng bộ gửi lệnh phát qua `playbackQueue`. Mở nhiều
-kết nối TLS đồng thời (stream + worker lời + worker web) làm tăng áp lực DRAM
-nội bộ, nên chỉ cho phép một lần tải SD tại một thời điểm (`downloadBusy`).
+tìm/dò YTMusic (`ytmWorkerTask`), worker tải ảnh bìa (`ytm-cover`) và worker mạng
+web (`networkWorkerTask`) chạy trong các task FreeRTOS riêng. Các tác vụ tải
+xuống (`/download` / `/api/download`) chạy bất đồng bộ qua `webJobQueue`
+(`maxWebJobs = 4`) và báo tiến trình qua `/job` và `/api/job`, chuyển các lệnh
+phát về vòng lặp chính qua `playbackQueue`. Các yêu cầu search/feed tới
+YTMusicServer được thực hiện trực tiếp bởi trang điều khiển trình duyệt, và bởi
+`ytmWorkerTask` của ESP32 cho màn hình YTMusic trên thiết bị; stream đã chọn,
+tải lưu vào SD và tải `.lrc`/ảnh bìa tùy chọn đi qua firmware. Chỉ
+`/api/control?action=url`, lựa chọn kết quả YTMusic trên TFT và các kênh radio
+cấu hình sẵn gọi `playRadio()`; các handler web chạy từ vòng lặp chính, trong
+khi tác vụ bất đồng bộ gửi lệnh phát qua `playbackQueue`. Mở nhiều kết nối TLS
+đồng thời (stream + worker lời + worker web) làm tăng áp lực DRAM nội bộ, nên
+chỉ cho phép một lần tải SD tại một thời điểm (`downloadBusy`).
 
 Upload, tải xuống và quét lại SD đều dừng phát local trước khi truy cập thẻ.
 Không ghi/quét lại SD trong khi một bài local đang mở. Phát radio stream qua
