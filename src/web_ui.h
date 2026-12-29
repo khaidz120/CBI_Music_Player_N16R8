@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.1.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.2.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">

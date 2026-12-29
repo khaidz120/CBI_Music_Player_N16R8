@@ -65,7 +65,7 @@ python3 server.py --host 0.0.0.0 --port 8765 --udp-port 8766
 Khi khởi động, server in và lưu vào `server_info.txt` thông tin dạng:
 
 ```text
-YTMusicServer v1.0.0
+YTMusicServer v1.2.0
 Bind:       0.0.0.0:8765
 Local IP:   192.168.0.5
 All IPs:    192.168.0.5

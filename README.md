@@ -1,6 +1,6 @@
 # Music ESP32-S3 — CBI Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.1.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.2.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Firmware được chia thành
 bốn ứng dụng trên Home: **Music** (thư viện thẻ SD), **Radio** (các kênh nghe
 nhanh trên thiết bị), **YTMusic** (tìm kiếm trực tuyến và phát stream ngay trên
@@ -13,6 +13,42 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
+
+## Thay đổi từ v1.1.0 lên v1.2.0
+
+### Đã thêm
+- **Firmware ESP32-S3:** màn hình YTMusic trên TFT (tự dò server LAN/Cloudflare,
+  tìm kiếm bằng bàn phím trên thiết bị, phân trang 10 bài/trang, cache 3 trang
+  trong RAM, tự chuyển bài, tự phát lại khi stream dừng giữa bài, bàn phím nhập
+  địa chỉ server), tải và hiển thị ảnh bìa YTMusic ở Now Playing, lưu kèm ảnh
+  bìa `.jpg` và lời `.lrc` khi tải nhạc về SD.
+- **Web UI nhúng:** toàn bộ giao diện offline trong `src/web_ui.h` với thẻ
+  **Tìm nhạc trực tuyến** (YTMusicServer, phân trang **Trang tiếp theo →**, tìm
+  theo danh mục, tự động chuyển bài), **Lưu vào SD**, **Nhạc đã lưu** và
+  **Quản lý SD**.
+- **API HTTP mới:** 24 endpoint mới cho lưu SD (`/api/save/*`), nhạc đã lưu
+  (`/api/saved`) và quản lý SD (`/api/sd/*`); `/api/state` bổ sung `ytmServer`,
+  `ytmActive`, `ytmPublic`, `ytm`, `trackPath`, `sourceUrl`.
+- **YTMusicServer v1.2.0:** đóng gói mã nguồn trong [`ytmusicserver/`](ytmusicserver/)
+  gồm API feed/search phân trang (`page`, `limit`, `meta=1`, `hasMore`), tìm
+  kiếm theo danh mục, Web UI có nút trang tiếp theo và tự động chuyển bài, ảnh
+  bìa JPEG, lyrics `.lrc`, stream/download MP3, UDP discovery, Cloudflare
+  Tunnel, timeout `ytmusicapi` + fallback `yt-dlp`.
+- **Tài liệu & tên dự án:** README tiếng Việt đầy đủ; repo đổi tên thành
+  `music-esp32-s3`; phiên bản firmware và server nâng lên `1.2.0`.
+
+### Đã loại bỏ
+- Hàm `adminPage()` sinh trang HTML đơn giản trực tiếp trong `src/main.cpp`
+  (được thay bằng trang offline đầy đủ `ADMIN_PAGE_HTML` trong `src/web_ui.h`).
+- Mục **Thăm dò nguồn trực tuyến (2026-12-21)** khỏi README.
+- Không xóa HTTP endpoint cũ nào; toàn bộ 23 endpoint của v1.1.0 vẫn được giữ
+  (tổng cộng 47 endpoint sau khi thêm 24 endpoint mới).
+
+### Giữ nguyên / tương thích ngược
+- Các đường dẫn `/download`, `/api/download`, `/api/job`, `/radio`, `/catalog`,
+  `/audius`, `/presets`, `/cover`, `/wifi-qr` vẫn hoạt động.
+- UDP discovery vẫn nhận cả `YTMUSRV?` và `YTSRV?`; API feed/search không có
+  `meta=1` vẫn trả về mảng JSON như bản cũ.
 
 ## Sơ đồ GPIO
 
@@ -219,7 +255,7 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
 - ESP32-S3 không hỗ trợ Bluetooth Classic A2DP. Cần dùng bộ truyền ngoài nếu
   muốn nghe qua tai nghe Bluetooth.
 
-## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.1.0)
+## Lưu vào SD, Nhạc đã lưu và Quản lý SD (Web UI v1.2.0)
 
 Trang web offline duy nhất (`/`, lưu trong flash dưới dạng chuỗi `PROGMEM`
 `ADMIN_PAGE_HTML` trong `src/web_ui.h`; chỉ dùng CSS/JS/SVG inline, không CDN hay
@@ -365,15 +401,3 @@ sạc/bảo vệ LiPo. Sau đó kiểm tra theo thứ tự: DMA TFT, gắn SD �
 PCM5102A ở âm lượng thấp, TPA/giắc tai nghe và cực tính phát hiện tai nghe, rồi
 Wi-Fi + stream + lời bài hát + upload/download cổng web, kiểm tra độ liên tục
 âm thanh và heap/PSRAM trống.
-
-## Thăm dò nguồn trực tuyến (2026-12-21)
-
-- Tìm kiếm Audius không cần xác thực trả về JSON và endpoint stream bài hát
-  chuyển hướng tới `audio/mpeg` trong đợt thăm dò chỉ đọc. Phân giải stream tắt
-  theo dõi chuyển hướng và đọc header `Location` (chấp nhận đích đã phân giải
-  dạng `http://` hoặc `https://`).
-- Radio Browser trả về JSON đài, gồm VOV3; VOV3 phân giải thành HLS.
-- Các link thử nghiệm SomaFM, Radio Paradise và SmoothLounge trả về dữ liệu MP3.
-- Free Music Archive không được tích hợp vì API đã đóng và phát trực tiếp qua
-  hotlink bị cấm; xem [hướng dẫn cho nhà phát triển FMA](https://freemusicarchive.org/app-developers/).
-- Audius không cam kết 320 kbps, và không phải mọi bài đều phát/tải được.
