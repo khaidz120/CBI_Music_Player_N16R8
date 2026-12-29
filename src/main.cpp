@@ -150,6 +150,12 @@ bool lyricsEnabled = true, showLyrics = false;
 uint8_t lyricScale = 2, lyricAlign = 0, lyricColor = 0, lyricLayout = 0;
 uint16_t lyricCount = 0, lyricIndex = 0;
 bool lyricScroll = true, showAlbumArt = true;
+// Expanded 2D lyric style settings (3D-only options are intentionally omitted).
+uint8_t lyricFont = 0, lyricColorMode = 0, lyricColor2 = 0, lyricAppear = 0, lyricDisappear = 0, lyricMotion = 0;
+uint8_t lyricSpacing = 100, lyricMaxChars = 60;
+bool lyricUppercase = false;
+uint16_t lyricShownIndex = 0xFFFF, lyricPrevIndex = 0xFFFF;
+uint32_t lyricShownAt = 0, lyricPrevAt = 0;
 uint8_t themeMode = 0;
 uint8_t screenBrightness = 80, batteryPercent = 0;
 float batteryVolts = 0.0f;
@@ -448,6 +454,7 @@ void sortLyrics() {
 
 void parseLyrics(const String &content) {
   lyricCount = lyricIndex = 0;
+  lyricShownIndex = lyricPrevIndex = 0xFFFF; lyricShownAt = lyricPrevAt = 0;
   int start = 0;
   while (start < content.length()) {
     int end = content.indexOf('\n', start); if (end < 0) end = content.length();
@@ -877,28 +884,66 @@ void drawSettings() {
     gfx->setCursor(14, 222); gfx->print("AP: "); gfx->print(playerApEnabled ? "on 192.168.4.1" : "off");
     gfx->setTextColor(0x7BEF); gfx->setCursor(8, 276); gfx->print("LEFT: back"); return;
   }
-  static const char *colors[] = {"WHITE", "YELLOW", "CYAN", "PINK"};
   const String offsetText = (lyricOffsetMs > 0 ? String("+") : String("")) + String(lyricOffsetMs) + " ms";
-  const String values[] = {lyricsEnabled ? "ON" : "OFF", String(lyricScale), lyricAlign ? "CENTER" : "LEFT",
-    colors[lyricColor], lyricLayout ? "CURRENT" : "5 LINES", lyricScroll ? "SCROLL" : "STILL", offsetText};
-  static const char *labels[] = {"Lyrics", "Text size", "Alignment", "Text color", "Layout", "Motion", "Offset"};
+  constexpr uint8_t lyricSettingCount = 16;
+  const uint8_t visibleRows = 7;
+  auto settingLabel = [](uint8_t i) -> const char * {
+    static const char *labels[lyricSettingCount] = {
+      "Lyrics", "Font", "Text size", "Alignment", "Text color", "Color mode", "2nd color",
+      "Appear fx", "Disappear fx", "Motion", "Spacing", "Layout", "Max chars", "UPPERCASE", "Scroll", "Offset"};
+    return i < lyricSettingCount ? labels[i] : "";
+  };
+  auto settingValue = [&](uint8_t i) -> String {
+    static const char *fonts[] = {"CLASSIC", "LIGHT", "BOLD"};
+    static const char *colors[] = {"WHITE", "YELLOW", "CYAN", "PINK", "GREEN", "ORANGE", "PURPLE", "RED"};
+    static const char *modes[] = {"SINGLE", "RAINBOW", "ANIMATED"};
+    static const char *color2s[] = {"OFF", "WHITE", "YELLOW", "CYAN", "PINK", "GREEN", "ORANGE", "PURPLE", "RED"};
+    static const char *appears[] = {"FADE", "POP", "RISE", "DROP", "SLIDE"};
+    static const char *disappears[] = {"FADE", "UP", "DOWN", "SHRINK"};
+    static const char *motions[] = {"STILL", "WAVE", "BOUNCE", "FLOAT", "SWAY"};
+    static const char *sizes[] = {"75%", "100%", "150%"};
+    switch (i) {
+      case 0: return lyricsEnabled ? "ON" : "OFF";
+      case 1: return fonts[lyricFont % 3];
+      case 2: return sizes[(lyricScale - 1) % 3];
+      case 3: return lyricAlign ? "CENTER" : "LEFT";
+      case 4: return colors[lyricColor % 8];
+      case 5: return modes[lyricColorMode % 3];
+      case 6: return color2s[lyricColor2 % 9];
+      case 7: return appears[lyricAppear % 5];
+      case 8: return disappears[lyricDisappear % 4];
+      case 9: return motions[lyricMotion % 5];
+      case 10: return String(lyricSpacing) + "%";
+      case 11: return lyricLayout ? "CURRENT" : "5 LINES";
+      case 12: return String(lyricMaxChars);
+      case 13: return lyricUppercase ? "ON" : "OFF";
+      case 14: return lyricScroll ? "ON" : "OFF";
+      default: return offsetText;
+    }
+  };
   gfx->fillRoundRect(6, 38, 158, 214, 12, uiPanel());
-  gfx->setTextColor(uiMuted()); gfx->setCursor(16, 54); gfx->print("LYRIC STYLE");
-  for (uint8_t i = 0; i < 7; ++i) {
-    int y = 60 + i * 26;
-    if (i == settingsSelected) gfx->fillRoundRect(11, y, 148, 24, 5, uiAccent());
-    gfx->setTextColor(i == settingsSelected ? WHITE : uiText()); gfx->setCursor(16, y + 17); gfx->print(labels[i]);
-    int16_t labelEnd = 16 + textPixelWidth(labels[i]);
-    String value = values[i];
+  gfx->setTextColor(uiMuted()); gfx->setCursor(16, 54);
+  gfx->print("LYRIC STYLE "); gfx->print(settingsSelected + 1); gfx->print("/"); gfx->print(lyricSettingCount);
+  uint8_t firstLyricRow = settingsSelected >= visibleRows ? settingsSelected - (visibleRows - 1) : 0;
+  if (firstLyricRow + visibleRows > lyricSettingCount) firstLyricRow = lyricSettingCount - visibleRows;
+  for (uint8_t r = 0; r < visibleRows && firstLyricRow + r < lyricSettingCount; ++r) {
+    uint8_t idx = firstLyricRow + r;
+    int y = 60 + r * 26;
+    if (idx == settingsSelected) gfx->fillRoundRect(11, y, 148, 24, 5, uiAccent());
+    gfx->setTextColor(idx == settingsSelected ? WHITE : uiText()); gfx->setCursor(16, y + 17);
+    const char *label = settingLabel(idx);
+    gfx->print(label);
+    int16_t labelEnd = 16 + textPixelWidth(label);
+    String value = settingValue(idx);
     int16_t valueSpace = 156 - (labelEnd + 4);
     if (valueSpace < 8) valueSpace = 8;
     if (textPixelWidth(value) > valueSpace) value = utf8FitWidth(value, valueSpace);
     int16_t valueX = 156 - textPixelWidth(value);
     if (valueX < labelEnd + 4) valueX = labelEnd + 4;
-    gfx->setTextColor(i == settingsSelected ? WHITE : uiAccent()); gfx->setCursor(valueX, y + 17); gfx->print(value);
-    if (i < 6) gfx->drawFastHLine(16, y + 25, 136, uiMuted());
+    gfx->setTextColor(idx == settingsSelected ? WHITE : uiAccent()); gfx->setCursor(valueX, y + 17); gfx->print(value);
+    if (r + 1 < visibleRows && idx + 1 < lyricSettingCount) gfx->drawFastHLine(16, y + 25, 136, uiMuted());
   }
-  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 266); gfx->print("UP/DN SEL L/R offset");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 266); gfx->print("UP/DN L/R change");
   gfx->setCursor(8, 290); gfx->print("HOLD SEL: back");
 }
 
@@ -4242,9 +4287,18 @@ void startWifiPortal() {
   lyricScale = prefs.getUChar("scale", 2);
   if (lyricScale < 1 || lyricScale > 3) lyricScale = 2;
   lyricAlign = prefs.getUChar("lyralign", 0) ? 1 : 0;
-  lyricColor = prefs.getUChar("lyrcolor", 0) % 4;
+  lyricColor = prefs.getUChar("lyrcolor", 0) % 8;
   lyricLayout = prefs.getUChar("lyrlayout", 0) ? 1 : 0;
   lyricScroll = prefs.getBool("lyrscroll", true);
+  lyricFont = prefs.getUChar("lyrfont", 0) % 3;
+  lyricColorMode = prefs.getUChar("lyrcolormode", 0) % 3;
+  lyricColor2 = prefs.getUChar("lyrcolor2", 0) % 9;
+  lyricAppear = prefs.getUChar("lyrappear", 0) % 5;
+  lyricDisappear = prefs.getUChar("lyrdisappear", 0) % 4;
+  lyricMotion = prefs.getUChar("lyrmotion", 0) % 5;
+  lyricSpacing = constrain((int)prefs.getUChar("lyrspacing", 100), 80, 140);
+  lyricMaxChars = constrain((int)prefs.getUChar("lyrmaxchars", 60), 20, 100);
+  lyricUppercase = prefs.getBool("lyrupper", false);
   themeMode = prefs.getUChar("theme", 0) % 3;
   screenBrightness = constrain(prefs.getUChar("brightness", 80), 5, 100);
   showAlbumArt = prefs.getBool("cover", true);
@@ -4286,6 +4340,9 @@ void startWifiPortal() {
     state["sd"] = sdReady; state["lyrics"] = lyricsEnabled; state["offset"] = lyricOffsetMs;
     state["scale"] = lyricScale; state["align"] = lyricAlign; state["lyrColor"] = lyricColor;
     state["layout"] = lyricLayout; state["scroll"] = lyricScroll; state["theme"] = themeMode; state["cover"] = showAlbumArt;
+    state["lyrFont"] = lyricFont; state["lyrColorMode"] = lyricColorMode; state["lyrColor2"] = lyricColor2;
+    state["lyrAppear"] = lyricAppear; state["lyrDisappear"] = lyricDisappear; state["lyrMotion"] = lyricMotion;
+    state["lyrSpacing"] = lyricSpacing; state["lyrMaxChars"] = lyricMaxChars; state["lyrUpper"] = lyricUppercase;
     state["brightness"] = screenBrightness; state["batteryPercent"] = batteryPercent; state["batteryVolts"] = batteryVolts;
     state["trackCount"] = trackCount; state["trackIndex"] = currentTrackIndex; state["libraryVersion"] = libraryVersion; state["coverVersion"] = coverVersion.load();
     state["trackPath"] = currentTrackPath; state["sourceUrl"] = currentSourceUrl;
@@ -4362,11 +4419,17 @@ void startWifiPortal() {
     else if (action == "theme" || action == "brightness" || action == "cover" ||
              action == "lyrics" || action == "offset" || action == "scale" ||
              action == "align" || action == "lyrcolor" || action == "layout" ||
-             action == "scroll") {
+             action == "scroll" || action == "lyrfont" || action == "lyrcolormode" ||
+             action == "lyrcolor2" || action == "lyrappear" || action == "lyrdisappear" ||
+             action == "lyrmotion" || action == "lyrspacing" || action == "lyrmaxchars" ||
+             action == "lyrupper") {
       if (!server.hasArg("value")) { server.send(400, "text/plain", "Missing value"); return; }
       String value = server.arg("value");
       bool numericAction = action == "theme" || action == "brightness" || action == "offset" ||
-                           action == "scale" || action == "lyrcolor";
+                           action == "scale" || action == "lyrcolor" || action == "lyrfont" ||
+                           action == "lyrcolormode" || action == "lyrcolor2" || action == "lyrappear" ||
+                           action == "lyrdisappear" || action == "lyrmotion" || action == "lyrspacing" ||
+                           action == "lyrmaxchars";
       long numeric = 0;
       if (numericAction && !parseIntArg(value, numeric)) {
         server.send(400, "text/plain", "Invalid value"); return;
@@ -4378,9 +4441,19 @@ void startWifiPortal() {
       else if (action == "offset") { lyricOffsetMs = constrain((int32_t)constrain(numeric, -60000L, 60000L), -60000, 60000); prefs.begin("cbi-player", false); prefs.putInt("offset", lyricOffsetMs); prefs.end(); }
       else if (action == "scale") { lyricScale = constrain((int)numeric, 1, 3); prefs.begin("cbi-player", false); prefs.putUChar("scale", lyricScale); prefs.end(); }
       else if (action == "align") { lyricAlign = argEnabled(value) ? 1 : 0; prefs.begin("cbi-player", false); prefs.putUChar("lyralign", lyricAlign); prefs.end(); }
-      else if (action == "lyrcolor") { lyricColor = constrain((int)numeric, 0, 3); prefs.begin("cbi-player", false); prefs.putUChar("lyrcolor", lyricColor); prefs.end(); }
+      else if (action == "lyrcolor") { lyricColor = constrain((int)numeric, 0, 7); prefs.begin("cbi-player", false); prefs.putUChar("lyrcolor", lyricColor); prefs.end(); }
       else if (action == "layout") { lyricLayout = argEnabled(value) ? 1 : 0; prefs.begin("cbi-player", false); prefs.putUChar("lyrlayout", lyricLayout); prefs.end(); }
       else if (action == "scroll") { lyricScroll = argEnabled(value); prefs.begin("cbi-player", false); prefs.putBool("lyrscroll", lyricScroll); prefs.end(); }
+      else if (action == "lyrfont") { lyricFont = constrain((int)numeric, 0, 2); prefs.begin("cbi-player", false); prefs.putUChar("lyrfont", lyricFont); prefs.end(); }
+      else if (action == "lyrcolormode") { lyricColorMode = constrain((int)numeric, 0, 2); prefs.begin("cbi-player", false); prefs.putUChar("lyrcolormode", lyricColorMode); prefs.end(); }
+      else if (action == "lyrcolor2") { lyricColor2 = constrain((int)numeric, 0, 8); prefs.begin("cbi-player", false); prefs.putUChar("lyrcolor2", lyricColor2); prefs.end(); }
+      else if (action == "lyrappear") { lyricAppear = constrain((int)numeric, 0, 4); prefs.begin("cbi-player", false); prefs.putUChar("lyrappear", lyricAppear); prefs.end(); }
+      else if (action == "lyrdisappear") { lyricDisappear = constrain((int)numeric, 0, 3); prefs.begin("cbi-player", false); prefs.putUChar("lyrdisappear", lyricDisappear); prefs.end(); }
+      else if (action == "lyrmotion") { lyricMotion = constrain((int)numeric, 0, 4); prefs.begin("cbi-player", false); prefs.putUChar("lyrmotion", lyricMotion); prefs.end(); }
+      else if (action == "lyrspacing") { lyricSpacing = constrain((int)numeric, 80, 140); prefs.begin("cbi-player", false); prefs.putUChar("lyrspacing", lyricSpacing); prefs.end(); }
+      else if (action == "lyrmaxchars") { lyricMaxChars = constrain((int)numeric, 20, 100); prefs.begin("cbi-player", false); prefs.putUChar("lyrmaxchars", lyricMaxChars); prefs.end(); }
+      else if (action == "lyrupper") { lyricUppercase = argEnabled(value); prefs.begin("cbi-player", false); prefs.putBool("lyrupper", lyricUppercase); prefs.end(); }
+      lyricShownIndex = lyricPrevIndex = 0xFFFF;
     }
     else if (action == "rescan") {
       if (downloadBusy) { server.send(409, "text/plain", "Download in progress"); return; }
@@ -5547,6 +5620,144 @@ void drawYtmServerKeyboard() {
   drawYtmKeypad(ytmServerInput, "SERVER ADDRESS", "IP or CF link", true);
 }
 
+uint16_t lyricBlend565(uint16_t a, uint16_t b, uint8_t t) {
+  if (t == 0) return a;
+  if (t >= 255) return b;
+  int ar = (a >> 11) & 0x1F, ag = (a >> 5) & 0x3F, ab = a & 0x1F;
+  int br = (b >> 11) & 0x1F, bg = (b >> 5) & 0x3F, bb = b & 0x1F;
+  int r = ar + (br - ar) * (int)t / 255;
+  int g = ag + (bg - ag) * (int)t / 255;
+  int bl = ab + (bb - ab) * (int)t / 255;
+  return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+uint16_t lyricHsv565(uint16_t hue) {
+  hue %= 360;
+  float h = hue / 60.0f;
+  int i = (int)h;
+  float f = h - i;
+  float q = 1.0f - f, p = 1.0f - h + i, t = 1.0f - (h - i);
+  (void)p; (void)t;
+  float r = 1, g = 1, b = 1;
+  switch (i) {
+    case 0: r = 1; g = f; b = 0; break;
+    case 1: r = q; g = 1; b = 0; break;
+    case 2: r = 0; g = 1; b = f; break;
+    case 3: r = 0; g = q; b = 1; break;
+    case 4: r = f; g = 0; b = 1; break;
+    default: r = 1; g = 0; b = q; break;
+  }
+  uint8_t R = (uint8_t)(r * 255.0f), G = (uint8_t)(g * 255.0f), B = (uint8_t)(b * 255.0f);
+  return (uint16_t)(((R & 0xF8) << 8) | ((G & 0xFC) << 3) | (B >> 3));
+}
+
+size_t lyricReadUtf8(const String &s, size_t i, uint32_t &cp) {
+  size_t n = s.length();
+  if (i >= n) { cp = 0; return 0; }
+  uint8_t b0 = (uint8_t)s[i];
+  if (b0 < 0x80) { cp = b0; return 1; }
+  if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+    cp = ((uint32_t)(b0 & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F); return 2;
+  }
+  if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+    cp = ((uint32_t)(b0 & 0x0F) << 12) | (((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F); return 3;
+  }
+  if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+    cp = ((uint32_t)(b0 & 0x07) << 18) | (((uint8_t)s[i + 1] & 0x3F) << 12) |
+         (((uint8_t)s[i + 2] & 0x3F) << 6) | ((uint8_t)s[i + 3] & 0x3F); return 4;
+  }
+  cp = b0; return 1;
+}
+
+void lyricAppendUtf8(String &out, uint32_t cp) {
+  if (cp < 0x80) out += (char)cp;
+  else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+  else if (cp < 0x10000) {
+    out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+  } else {
+    out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F));
+    out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+  }
+}
+
+String lyricToUpperVn(const String &in) {
+  String out; out.reserve(in.length() + 4);
+  size_t i = 0;
+  while (i < in.length()) {
+    uint32_t cp = 0; size_t step = lyricReadUtf8(in, i, cp);
+    if (!step) break; i += step;
+    if (cp >= 'a' && cp <= 'z') cp -= 32;
+    else if (cp == 0x0111) cp = 0x0110; // đ -> Đ
+    else if (cp == 0x0103) cp = 0x0102; // ă -> Ă
+    else if (cp == 0x01A1) cp = 0x01A0; // ơ -> Ơ
+    else if (cp == 0x01B0) cp = 0x01AF; // ư -> Ư
+    else if (cp >= 0x00E0 && cp <= 0x00E5) cp -= 0x20;
+    else if (cp >= 0x00E8 && cp <= 0x00EB) cp -= 0x20;
+    else if (cp >= 0x00EC && cp <= 0x00EF) cp -= 0x20;
+    else if (cp == 0x00F1) cp = 0x00D1;
+    else if (cp >= 0x00F2 && cp <= 0x00F6) cp -= 0x20;
+    else if (cp >= 0x00F9 && cp <= 0x00FC) cp -= 0x20;
+    else if (cp == 0x00FD) cp = 0x00DD;
+    // Vietnamese precomposed lowercase glyphs are odd codepoints paired with
+    // their uppercase form one below (U+1EA0..U+1EF9).
+    else if (cp >= 0x1EA1 && cp <= 0x1EF9 && (cp & 1)) cp -= 1;
+    lyricAppendUtf8(out, cp);
+  }
+  return out;
+}
+
+String lyricDisplayText(const String &raw) {
+  String t = lyricUppercase ? lyricToUpperVn(raw) : raw;
+  if (lyricMaxChars && utf8Count(t) > lyricMaxChars) t = utf8Prefix(t, lyricMaxChars);
+  return t;
+}
+
+uint16_t lyricPaletteColor(uint8_t idx) {
+  static const uint16_t dark[] = {WHITE, 0xFFE0, 0x07FF, 0xF81F, 0x5F0A, 0xFD20, 0xC81F, 0xF800};
+  static const uint16_t light[] = {0x2104, 0x8A80, 0x0353, 0xA81F, 0x2441, 0xB320, 0x781F, 0xA000};
+  return themeMode == 1 ? light[idx % 8] : dark[idx % 8];
+}
+
+int8_t lyricLetterGap() {
+  int gap = (int)lyricSpacing - 100;
+  return (int8_t)(gap >= 0 ? gap / 20 : -((-gap) / 20));
+}
+
+int16_t lyricTextWidth(const String &text, int8_t letterGap) {
+  int16_t w = textPixelWidth(text);
+  if (letterGap > 0) {
+    size_t n = utf8Count(text);
+    if (n > 1) w += (int16_t)((n - 1) * (size_t)letterGap);
+  }
+  return w;
+}
+
+void drawLyricTextLine(const String &text, int16_t x, int16_t y, uint16_t c1, uint16_t c2,
+                       bool gradient, int8_t letterGap, bool bold) {
+  if (!text.length()) return;
+  if (!gradient && letterGap == 0 && !bold) {
+    gfx->setTextColor(c1); gfx->setCursor(x, y); gfx->print(text); return;
+  }
+  int16_t totalW = lyricTextWidth(text, letterGap);
+  size_t n = utf8Count(text);
+  size_t i = 0, ci = 0;
+  int16_t cx = x;
+  while (i < text.length()) {
+    size_t step = utf8CharBytes(text, i); if (!step) break;
+    String ch = text.substring(i, i + step); i += step;
+    uint16_t c = c1;
+    if (gradient && totalW > 0 && n > 1) {
+      uint8_t t = (uint8_t)((uint32_t)constrain((int)(cx - x), 0, (int)totalW) * 255UL / (uint32_t)totalW);
+      c = lyricBlend565(c1, c2, t);
+    }
+    gfx->setTextColor(c);
+    gfx->setCursor(cx, y); gfx->print(ch);
+    if (bold) { gfx->setCursor(cx + 1, y); gfx->print(ch); }
+    cx += textPixelWidth(ch) + ((ci + 1 < n) ? letterGap : 0);
+    ++ci;
+  }
+}
+
 bool drawJpegCover(const String &jpgPath, const String &memData, const char *&coverMessage) {
   bool fromMem = memData.length() >= 3;
   if (!fromMem && !jpgPath.length()) return false;
@@ -5601,37 +5812,103 @@ void drawScreen() {
         while (lyricIndex + 1 < lyricCount && lyrics[lyricIndex + 1].ms <= elapsed) ++lyricIndex;
       }
     }
-    static const uint16_t darkLyricColors[] = {WHITE, 0xFFE0, 0x07FF, 0xF81F};
-    static const uint16_t lightLyricColors[] = {0x2104, 0x8A80, 0x0353, 0xA81F};
-    const uint16_t activeColor = themeMode == 1 ? lightLyricColors[lyricColor] : darkLyricColors[lyricColor];
+    const uint32_t nowMs = millis();
+    if (lyricShownIndex != lyricIndex) {
+      lyricPrevIndex = lyricShownIndex;
+      lyricPrevAt = (lyricPrevIndex < lyricCount) ? nowMs : 0;
+      lyricShownIndex = lyricIndex;
+      lyricShownAt = nowMs;
+    }
+    gfx->setFont(lyricFont == 1 ? u8g2_font_unifont_t_vietnamese2 : u8g2_font_unifont_t_vietnamese1);
+    const bool boldFont = lyricFont == 2;
+    const int8_t letterGap = lyricLetterGap();
     gfx->setTextColor(uiAccent()); gfx->setTextSize(1); gfx->setCursor(8, 20); gfx->print("LYRICS");
-    int rows = lyricLayout ? 1 : (lyricScale >= 3 ? 3 : 5);
-    int lineHeight = 16 * lyricScale + 6;
+    const int rows = lyricLayout ? 1 : (lyricScale >= 3 ? 3 : 5);
+    int lineHeight = 16 * (int)lyricScale + 6 + ((int)lyricSpacing - 100) * (int)lyricScale / 20;
+    if (lineHeight < 16 * (int)lyricScale + 2) lineHeight = 16 * (int)lyricScale + 2;
     int first = lyricLayout ? int(lyricIndex) : int(lyricIndex) - rows / 2;
     if (first < 0) first = 0;
     int top = 60 + (210 - rows * lineHeight) / 2;
     if (top < 56) top = 56;
-    const int16_t maxTextWidth = lyricAlign ? (screenW - 2) : (screenW - 12);
-    gfx->setTextSize(lyricScale);
+    int16_t maxTextWidth = lyricAlign ? (screenW - 2) : (screenW - 12);
+    if (letterGap > 0) maxTextWidth -= 2;
+    const bool hasPrev = lyricPrevIndex < lyricCount && nowMs - lyricPrevAt < 320;
+    const float prevP = hasPrev ? constrain((nowMs - lyricPrevAt) / 320.0f, 0.0f, 1.0f) : 1.0f;
+    const float appearP = constrain((nowMs - lyricShownAt) / 300.0f, 0.0f, 1.0f);
+    const float appearEase = 1.0f - (1.0f - appearP) * (1.0f - appearP);
+
+    auto lyricColorsFor = [&](uint32_t pos, uint16_t &c1, uint16_t &c2, bool &gradient) {
+      if (lyricColorMode == 0) {
+        c1 = lyricPaletteColor(lyricColor);
+        if (lyricColor2 > 0) { c2 = lyricPaletteColor((uint8_t)(lyricColor2 - 1)); gradient = c2 != c1; }
+        else { c2 = c1; gradient = false; }
+      } else if (lyricColorMode == 1) {
+        c1 = lyricHsv565((uint16_t)((pos * 53 + 15) % 360));
+        if (lyricColor2 > 0) { c2 = lyricPaletteColor((uint8_t)(lyricColor2 - 1)); gradient = true; }
+        else { c2 = c1; gradient = false; }
+      } else {
+        uint16_t hue = (uint16_t)((nowMs / 14 + pos * 35) % 360);
+        c1 = lyricHsv565(hue);
+        c2 = lyricColor2 > 0 ? lyricPaletteColor((uint8_t)(lyricColor2 - 1)) : lyricHsv565((uint16_t)((hue + 70) % 360));
+        gradient = true;
+      }
+    };
+
+    auto drawLyricRow = [&](int pos, int rowY, bool active, bool prevGhost) {
+      String text = lyricDisplayText(lyrics[pos].text);
+      if (!text.length()) return;
+      uint16_t c1 = uiMuted(), c2 = uiMuted();
+      bool gradient = false;
+      int textSize = lyricScale;
+      int dx = 0, dy = 0;
+      uint8_t alpha = 255;
+      if (active || prevGhost) lyricColorsFor((uint32_t)pos, c1, c2, gradient);
+      if (prevGhost) {
+        alpha = (uint8_t)(255.0f * (1.0f - prevP));
+        if (lyricDisappear == 1) dy -= (int)(prevP * 9.0f);
+        else if (lyricDisappear == 2) dy += (int)(prevP * 9.0f);
+        else if (lyricDisappear == 3 && prevP > 0.35f) textSize = max(1, textSize - 1);
+      } else if (active) {
+        if (lyricAppear == 1) dy += (int)((1.0f - appearEase) * 8.0f - sinf(appearP * 3.14159f) * 3.0f);
+        else if (lyricAppear == 2) dy += (int)((1.0f - appearEase) * 9.0f);
+        else if (lyricAppear == 3) dy -= (int)((1.0f - appearEase) * 9.0f);
+        else if (lyricAppear == 4) dx += (int)((1.0f - appearEase) * 16.0f);
+        float tsec = nowMs / 1000.0f;
+        if (lyricMotion == 1) dy += (int)lroundf(sinf(tsec * 7.0f) * 1.5f);
+        else if (lyricMotion == 2) dy -= (int)lroundf(fabsf(sinf(tsec * 10.0f)) * 3.0f);
+        else if (lyricMotion == 3) { dy += (int)lroundf(sinf(tsec * 3.5f) * 2.0f); dx += (int)lroundf(cosf(tsec * 2.5f) * 2.0f); }
+        else if (lyricMotion == 4) dx += (int)lroundf(sinf(tsec * 6.0f) * 4.0f);
+        if (lyricAppear != 1) alpha = (uint8_t)(70.0f + 185.0f * appearEase);
+      }
+      if (alpha < 255) { c1 = lyricBlend565(bg, c1, alpha); c2 = lyricBlend565(bg, c2, alpha); }
+      gfx->setTextSize(textSize);
+      int16_t width = lyricTextWidth(text, letterGap);
+      if (width > maxTextWidth) {
+        if (active && lyricScroll) text = marqueeWindowPixels(text, nowMs / 300, maxTextWidth);
+        else text = utf8FitWidth(text, maxTextWidth);
+        width = lyricTextWidth(text, letterGap);
+      }
+      int x = (lyricAlign ? (screenW - width) / 2 : 6) + dx;
+      if (x < 2) x = 2;
+      int y = rowY + dy;
+      drawLyricTextLine(text, x, y, c1, c2, gradient, letterGap, boldFont);
+    };
+
+    if (lyricLayout && hasPrev) {
+      int centerY = 162 + (lyricScale - 1) * 8;
+      drawLyricRow((int)lyricPrevIndex, centerY, false, true);
+    }
     for (int i = 0; i < rows; ++i) {
       int lyricPos = first + i;
       if (lyricPos < 0 || lyricPos >= (int)lyricCount) continue;
       bool active = lyricPos == int(lyricIndex);
-      String text = lyrics[lyricPos].text;
-      if (textPixelWidth(text) > maxTextWidth) {
-        if (active && lyricScroll) text = marqueeWindowPixels(text, millis() / 300, maxTextWidth);
-        else text = utf8FitWidth(text, maxTextWidth);
-      }
-      int width = textPixelWidth(text);
-      int x = lyricAlign ? (screenW - width) / 2 : 6;
-      if (x < 2) x = 2;
+      bool prevGhost = !active && hasPrev && lyricPos == int(lyricPrevIndex);
       int y;
       if (lyricLayout) y = 162 + (lyricScale - 1) * 8;
       else y = top + i * lineHeight + 14 * lyricScale;
-      gfx->setTextColor(active ? activeColor : uiMuted());
-      gfx->setCursor(x, y);
-      gfx->print(text);
+      drawLyricRow(lyricPos, y, active, prevGhost);
     }
+    gfx->setFont(u8g2_font_unifont_t_vietnamese1);
     gfx->setTextSize(1); gfx->setTextColor(uiMuted()); gfx->setCursor(8, 300);
     gfx->print("UP/DN vol L/R track");
     drawStatusBar(); dirty = false; return;
@@ -5999,33 +6276,47 @@ void handleKey(Key k) {
       if (k == LEFT || k == MENU || k == SELECT) { settingsPage = 0; settingsSelected = 4; }
       dirty = true; return;
     }
-    if (k == UP) settingsSelected = (settingsSelected + 6) % 7;
-    else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 7;
-    else if (k == MENU) { settingsPage = 1; settingsSelected = 3; }
-    else if (k == LEFT) {
-      if (settingsSelected == 6) adjustLyricOffset(-50);
-      else { settingsPage = 1; settingsSelected = 3; }
-    } else if (k == RIGHT) {
-      if (settingsSelected == 6) adjustLyricOffset(50);
-    } else if (k == SELECT) {
-      if (settingsSelected == 0) {
-        lyricsEnabled = !lyricsEnabled; if (!lyricsEnabled) showLyrics = false;
-        prefs.begin("cbi-player", false); prefs.putBool("lyrics", lyricsEnabled); prefs.end();
-      } else if (settingsSelected == 1) {
-        lyricScale = lyricScale >= 3 ? 1 : lyricScale + 1;
-        prefs.begin("cbi-player", false); prefs.putUChar("scale", lyricScale); prefs.end();
-      } else if (settingsSelected == 2) {
-        lyricAlign = !lyricAlign; prefs.begin("cbi-player", false); prefs.putUChar("lyralign", lyricAlign); prefs.end();
-      } else if (settingsSelected == 3) {
-        lyricColor = (lyricColor + 1) % 4; prefs.begin("cbi-player", false); prefs.putUChar("lyrcolor", lyricColor); prefs.end();
-      } else if (settingsSelected == 4) {
-        lyricLayout = !lyricLayout; prefs.begin("cbi-player", false); prefs.putUChar("lyrlayout", lyricLayout); prefs.end();
-      } else if (settingsSelected == 5) {
-        lyricScroll = !lyricScroll; prefs.begin("cbi-player", false); prefs.putBool("lyrscroll", lyricScroll); prefs.end();
-      } else {
-        adjustLyricOffset(50);
+    constexpr uint8_t lyricSettingCount = 16;
+    auto adjustLyricSetting = [&](uint8_t idx, int dir) {
+      prefs.begin("cbi-player", false);
+      switch (idx) {
+        case 0: lyricsEnabled = !lyricsEnabled; if (!lyricsEnabled) showLyrics = false; prefs.putBool("lyrics", lyricsEnabled); break;
+        case 1: lyricFont = (uint8_t)((lyricFont + dir + 3) % 3); prefs.putUChar("lyrfont", lyricFont); break;
+        case 2: lyricScale = (uint8_t)((lyricScale - 1 + dir + 3) % 3 + 1); prefs.putUChar("scale", lyricScale); break;
+        case 3: lyricAlign = lyricAlign ? 0 : 1; prefs.putUChar("lyralign", lyricAlign); break;
+        case 4: lyricColor = (uint8_t)((lyricColor + dir + 8) % 8); prefs.putUChar("lyrcolor", lyricColor); break;
+        case 5: lyricColorMode = (uint8_t)((lyricColorMode + dir + 3) % 3); prefs.putUChar("lyrcolormode", lyricColorMode); break;
+        case 6: lyricColor2 = (uint8_t)((lyricColor2 + dir + 9) % 9); prefs.putUChar("lyrcolor2", lyricColor2); break;
+        case 7: lyricAppear = (uint8_t)((lyricAppear + dir + 5) % 5); prefs.putUChar("lyrappear", lyricAppear); break;
+        case 8: lyricDisappear = (uint8_t)((lyricDisappear + dir + 4) % 4); prefs.putUChar("lyrdisappear", lyricDisappear); break;
+        case 9: lyricMotion = (uint8_t)((lyricMotion + dir + 5) % 5); prefs.putUChar("lyrmotion", lyricMotion); break;
+        case 10: {
+          int next = (int)lyricSpacing + (dir >= 0 ? 5 : -5);
+          if (next > 140) next = 80; else if (next < 80) next = 140;
+          lyricSpacing = (uint8_t)next; prefs.putUChar("lyrspacing", lyricSpacing); break;
+        }
+        case 11: lyricLayout = lyricLayout ? 0 : 1; prefs.putUChar("lyrlayout", lyricLayout); break;
+        case 12: {
+          int next = (int)lyricMaxChars + (dir >= 0 ? 10 : -10);
+          if (next > 100) next = 20; else if (next < 20) next = 100;
+          lyricMaxChars = (uint8_t)next; prefs.putUChar("lyrmaxchars", lyricMaxChars); break;
+        }
+        case 13: lyricUppercase = !lyricUppercase; prefs.putBool("lyrupper", lyricUppercase); break;
+        case 14: lyricScroll = !lyricScroll; prefs.putBool("lyrscroll", lyricScroll); break;
+        default: {
+          int32_t next = constrain(lyricOffsetMs + (dir >= 0 ? 50 : -50), -60000L, 60000L);
+          lyricOffsetMs = next; prefs.putInt("offset", lyricOffsetMs); break;
+        }
       }
-    }
+      prefs.end();
+      lyricShownIndex = lyricPrevIndex = 0xFFFF;
+      dirty = true;
+    };
+    if (k == UP) settingsSelected = (settingsSelected + lyricSettingCount - 1) % lyricSettingCount;
+    else if (k == DOWN) settingsSelected = (settingsSelected + 1) % lyricSettingCount;
+    else if (k == MENU) { settingsPage = 1; settingsSelected = 3; }
+    else if (k == LEFT) adjustLyricSetting(settingsSelected, -1);
+    else if (k == RIGHT || k == SELECT) adjustLyricSetting(settingsSelected, 1);
     dirty = true; return;
   }
   if (k == MENU) {
@@ -6284,11 +6575,16 @@ void loop() {
     // Only measure with the real font when a 300 ms marquee tick has elapsed.
     if (lyricScroll && lyricBucket != lastLyricBucket) {
       lastLyricBucket = lyricBucket;
-      gfx->setFont(u8g2_font_unifont_t_vietnamese1);
+      gfx->setFont(lyricFont == 1 ? u8g2_font_unifont_t_vietnamese2 : u8g2_font_unifont_t_vietnamese1);
       gfx->setTextSize(lyricScale);
       int16_t maxTextWidth = lyricAlign ? (screenW - 2) : (screenW - 12);
       if (textPixelWidth(lyrics[lyricIndex].text) > maxTextWidth) dirty = true;
     }
+    uint32_t animNow = millis();
+    bool lyricAnimating = lyricMotion != 0 || lyricColorMode == 2 || lyricAppear == 1 ||
+                          (lyricAppear != 0 && animNow - lyricShownAt < 420) ||
+                          (lyricPrevIndex < lyricCount && animNow - lyricPrevAt < 420);
+    if (lyricAnimating && animNow - lastFrame >= 33) dirty = true;
   }
   if (millis() - lastStatusRefresh >= 30000) { lastStatusRefresh = millis(); dirty = true; }
   static uint32_t progressRefresh = 0;

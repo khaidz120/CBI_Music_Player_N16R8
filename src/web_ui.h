@@ -377,16 +377,29 @@ a{color:#8fc2ff}
       <div class="divider"></div>
       <label class="toggle"><input id="lyricsToggle" type="checkbox" onchange="cmd('lyrics',{value:this.checked?1:0})"> Lyric tự hiện sau 15 giây</label>
       <div class="row">
-        <label for="scale">Cỡ chữ</label>
-        <select id="scale" onchange="cmd('scale',{value:this.value})">
-          <option value="1">Nhỏ</option>
-          <option value="2">Vừa</option>
-          <option value="3">Lớn</option>
+        <label for="lyricFont">Phông chữ</label>
+        <select id="lyricFont" onchange="cmd('lyrfont',{value:this.value})">
+          <option value="0">Cơ bản</option>
+          <option value="1">Mảnh</option>
+          <option value="2">Đậm</option>
         </select>
+        <label for="scale">Tỉ lệ chữ (%)</label>
+        <select id="scale" onchange="cmd('scale',{value:this.value})">
+          <option value="1">75%</option>
+          <option value="2">100%</option>
+          <option value="3">150%</option>
+        </select>
+      </div>
+      <div class="row">
         <label for="align">Căn lề</label>
         <select id="align" onchange="cmd('align',{value:this.value})">
           <option value="0">Trái</option>
           <option value="1">Giữa</option>
+        </select>
+        <label for="layout">Bố cục</label>
+        <select id="layout" onchange="cmd('layout',{value:this.value})">
+          <option value="0">5 dòng</option>
+          <option value="1">Dòng hiện tại</option>
         </select>
       </div>
       <div class="row">
@@ -396,18 +409,74 @@ a{color:#8fc2ff}
           <option value="1">Vàng</option>
           <option value="2">Xanh cyan</option>
           <option value="3">Hồng</option>
+          <option value="4">Xanh lá</option>
+          <option value="5">Cam</option>
+          <option value="6">Tím</option>
+          <option value="7">Đỏ</option>
         </select>
-        <label for="layout">Bố cục</label>
-        <select id="layout" onchange="cmd('layout',{value:this.value})">
-          <option value="0">5 dòng</option>
-          <option value="1">Dòng hiện tại</option>
+        <label for="lyricColorMode">Chế độ màu</label>
+        <select id="lyricColorMode" onchange="cmd('lyrcolormode',{value:this.value})">
+          <option value="0">Một màu</option>
+          <option value="1">Cầu vồng từng dòng</option>
+          <option value="2">Cầu vồng chuyển động</option>
         </select>
       </div>
+      <div class="row">
+        <label for="lyricColor2">Màu thứ hai (chuyển sắc)</label>
+        <select id="lyricColor2" onchange="cmd('lyrcolor2',{value:this.value})">
+          <option value="0">Tắt</option>
+          <option value="1">Trắng</option>
+          <option value="2">Vàng</option>
+          <option value="3">Xanh cyan</option>
+          <option value="4">Hồng</option>
+          <option value="5">Xanh lá</option>
+          <option value="6">Cam</option>
+          <option value="7">Tím</option>
+          <option value="8">Đỏ</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="lyricAppear">Hiệu ứng xuất hiện</label>
+        <select id="lyricAppear" onchange="cmd('lyrappear',{value:this.value})">
+          <option value="0">Mờ dần</option>
+          <option value="1">Pop</option>
+          <option value="2">Bay lên</option>
+          <option value="3">Rơi xuống</option>
+          <option value="4">Trượt</option>
+        </select>
+        <label for="lyricDisappear">Hiệu ứng biến mất</label>
+        <select id="lyricDisappear" onchange="cmd('lyrdisappear',{value:this.value})">
+          <option value="0">Mờ dần</option>
+          <option value="1">Đi lên</option>
+          <option value="2">Đi xuống</option>
+          <option value="3">Thu nhỏ</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="lyricMotion">Chuyển động khi hiện</label>
+        <select id="lyricMotion" onchange="cmd('lyrmotion',{value:this.value})">
+          <option value="0">Đứng yên</option>
+          <option value="1">Sóng</option>
+          <option value="2">Nảy</option>
+          <option value="3">Trôi nổi</option>
+          <option value="4">Đung đưa</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="lyricSpacing">Khoảng cách chữ &amp; dòng (%)</label>
+        <input id="lyricSpacing" type="range" min="80" max="140" step="5" onchange="cmd('lyrspacing',{value:this.value})">
+      </div>
+      <div class="row">
+        <label for="lyricMaxChars">Giới hạn chữ mỗi dòng</label>
+        <input id="lyricMaxChars" type="range" min="20" max="100" step="10" onchange="cmd('lyrmaxchars',{value:this.value})">
+      </div>
+      <label class="toggle"><input id="lyricUppercase" type="checkbox" onchange="cmd('lyrupper',{value:this.checked?1:0})"> CHỮ IN HOA</label>
       <label class="toggle"><input id="scroll" type="checkbox" onchange="cmd('scroll',{value:this.checked?1:0})"> Chạy chữ dài</label>
       <div class="row">
         <label for="offset">Lệch lyric (ms)</label>
         <input id="offset" type="number" step="50" onchange="cmd('offset',{value:this.value})">
       </div>
+      <p class="muted small">Các tùy chọn 3D (cỡ chữ 3D, khoảng cách 3D, bối cảnh 3D) đã được lược bỏ vì màn hình TFT không hỗ trợ.</p>
       <p class="muted small">Độ sáng cần BL màn hình nối GPIO21.</p>
     </section>
 
@@ -961,8 +1030,12 @@ function renderState(s) {
   const setVal = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = String(v); };
   setVal('theme', s.theme); setVal('brightness', s.brightness); setVal('scale', s.scale);
   setVal('align', s.align); setVal('lyrColor', s.lyrColor); setVal('layout', s.layout); setVal('offset', s.offset);
+  setVal('lyricFont', s.lyrFont); setVal('lyricColorMode', s.lyrColorMode); setVal('lyricColor2', s.lyrColor2);
+  setVal('lyricAppear', s.lyrAppear); setVal('lyricDisappear', s.lyrDisappear); setVal('lyricMotion', s.lyrMotion);
+  setVal('lyricSpacing', s.lyrSpacing); setVal('lyricMaxChars', s.lyrMaxChars);
   const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
   setChk('coverToggle', s.cover); setChk('lyricsToggle', s.lyrics); setChk('scroll', s.scroll);
+  setChk('lyricUppercase', s.lyrUpper);
 
   const wifi = 'IP ' + (s.ip || '—') + ' · ' + (s.wifiConnected
     ? 'Đã kết nối ' + (s.ssid || 'Wi-Fi') + ' (' + s.rssi + ' dBm)'

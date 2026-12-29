@@ -177,13 +177,23 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
 - **Lời bài hát**: Lên/Xuống, Trái/Phải và Select vẫn hoạt động khi lời bài hát
   theo thời gian đang hiển thị. LRC đồng bộ xuất hiện sau 15 giây không thao tác
   nếu có trong Now Playing; đổi bài local khi lời đang hiển thị vẫn giữ màn hình
-  lời trong lúc tải tệp kế tiếp. Cỡ chữ, màu chữ, căn lề, bố cục (5 dòng, hoặc
-  tự động 3 dòng ở cỡ chữ 3 để vừa màn hình 170×320), chạy chữ, bật/tắt lời và
-  độ lệch thời gian chỉnh được trong Settings → Display → Lyric settings và trên
-  trang điều khiển bằng trình duyệt. Trên thiết bị, chọn **Offset** rồi dùng
-  Trái/Phải để chỉnh ±50 ms (phạm vi ±60.000 ms); giá trị được lưu vào
-  Preferences. Độ lệch lời được lưu dưới dạng số nguyên 32-bit có dấu tính bằng
-  mili giây.
+  lời trong lúc tải tệp kế tiếp. Mở rộng tùy biến lời bài hát 2D cho cả TFT
+  (Settings → Display → Lyric settings, danh sách 16 dòng cuộn bằng Up/Down,
+  Left/Right chỉnh giá trị, giữ Select để quay lại) và Web UI (Màn hình & lyric):
+  - **Phông chữ:** Cơ bản / Mảnh / Đậm; **Tỉ lệ chữ:** 75% / 100% / 150%.
+  - **Căn lề**, **Bố cục:** 5 dòng hoặc dòng hiện tại.
+  - **Màu chữ:** 8 màu (Trắng, Vàng, Xanh cyan, Hồng, Xanh lá, Cam, Tím, Đỏ).
+  - **Chế độ màu:** Một màu / Cầu vồng từng dòng / Cầu vồng chuyển động.
+  - **Màu thứ hai (chuyển sắc):** Tắt hoặc 8 màu, tạo gradient ngang cho dòng
+    đang hát.
+  - **Hiệu ứng xuất hiện:** Mờ dần / Pop / Bay lên / Rơi xuống / Trượt.
+  - **Hiệu ứng biến mất:** Mờ dần / Đi lên / Đi xuống / Thu nhỏ.
+  - **Chuyển động khi hiện:** Đứng yên / Sóng / Nảy / Trôi nổi / Đung đưa.
+  - **Khoảng cách chữ & dòng:** 80–140%; **Giới hạn chữ mỗi dòng:** 20–100 ký tự;
+    **CHỮ IN HOA** (hỗ trợ chữ tiếng Việt có dấu); **Chạy chữ dài**; **Offset**
+    ±50 ms mỗi lần (phạm vi ±60.000 ms, lưu Preferences dạng int32 mili giây).
+  - Các tùy chọn **3D không tương thích** (cỡ chữ 3D, khoảng cách 3D, bối cảnh
+    thế giới 3D) đã được lược bỏ khỏi cả TFT và Web UI.
 - Tệp `.lrc` local dùng UTF-8; bỏ qua thẻ metadata, tách nhiều mốc thời gian
   trên cùng một dòng, sắp xếp dòng theo thời gian và giữ tối đa 200 dòng. Nếu
   thiếu `.lrc` local, LRCLIB `/api/get` chính xác và fallback `/api/search` được
