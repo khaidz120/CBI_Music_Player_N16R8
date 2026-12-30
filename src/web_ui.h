@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.3.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.4.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -374,6 +374,18 @@ a{color:#8fc2ff}
         <input id="brightness" type="range" min="5" max="100" onchange="cmd('brightness',{value:this.value})">
       </div>
       <label class="toggle"><input id="coverToggle" type="checkbox" onchange="cmd('cover',{value:this.checked?1:0})"> Hiện ảnh bìa</label>
+      <label class="toggle"><input id="caffeineToggle" type="checkbox" onchange="cmd('caffeine',{value:this.checked?1:0})"> Giữ màn hình luôn bật (Keep Screen On)</label>
+      <div class="row">
+        <label for="screenTimeout">Hẹn giờ tắt màn hình</label>
+        <select id="screenTimeout" onchange="cmd('screen_timeout',{value:this.value})">
+          <option value="30">30 giây</option>
+          <option value="60">60 giây</option>
+          <option value="120">120 giây</option>
+          <option value="300">300 giây</option>
+          <option value="0">Tắt hẹn giờ (0)</option>
+        </select>
+      </div>
+      <label class="toggle"><input id="lyricAwakeToggle" type="checkbox" onchange="cmd('lyric_awake',{value:this.checked?1:0})"> Giữ màn hình khi đang hát lyric (Lyric awake)</label>
       <div class="divider"></div>
       <label class="toggle"><input id="lyricsToggle" type="checkbox" onchange="cmd('lyrics',{value:this.checked?1:0})"> Lyric tự hiện sau 15 giây</label>
       <div class="row">
@@ -478,6 +490,55 @@ a{color:#8fc2ff}
       </div>
       <p class="muted small">Các tùy chọn 3D (cỡ chữ 3D, khoảng cách 3D, bối cảnh 3D) đã được lược bỏ vì màn hình TFT không hỗ trợ.</p>
       <p class="muted small">Độ sáng cần BL màn hình nối GPIO21.</p>
+    </section>
+
+    <section class="card" id="bleCard">
+      <div class="card-head">
+        <h2>iPhone Companion (BLE)</h2>
+        <span class="pill" id="blePill">Đang đọc…</span>
+      </div>
+      <div class="muted small" id="bleInfo">Đang đọc trạng thái BLE…</div>
+      <label class="toggle"><input id="bleToggle" type="checkbox" onchange="cmd('ble',{value:this.checked?1:0})"> Bật BLE Companion (ANCS + HID)</label>
+      <div class="row">
+        <button type="button" class="danger" onclick="resetBlePairing()">Xóa ghép nối BLE</button>
+      </div>
+      <label class="toggle"><input id="ancsToggle" type="checkbox" onchange="cmd('ancs',{value:this.checked?1:0})"> Nhận thông báo ANCS (kể cả cuộc gọi đến)</label>
+      <label class="toggle"><input id="amsToggle" type="checkbox" onchange="cmd('ams',{value:this.checked?1:0})"> Bật Apple Media Service (AMS, tùy chọn)</label>
+      <p class="muted small">BLE dùng chung một kết nối cho HID (tìm iPhone), ANCS và AMS. Khi tắt BLE, máy giải phóng RAM của stack BLE; tìm iPhone qua BLE sẽ bật tạm 18 giây rồi tự tắt. Đổi cài đặt BLE/ANCS/AMS trên máy cũng nằm trong Cài đặt → BLE (iPhone).</p>
+    </section>
+
+    <section class="card" id="findCard">
+      <div class="card-head">
+        <h2>Find My</h2>
+        <span class="pill" id="findPill">Đang đọc…</span>
+      </div>
+      <div class="muted small" id="findInfo">Đang đọc trạng thái Find My…</div>
+      <div class="row">
+        <label for="findMode">Chế độ tìm iPhone</label>
+        <select id="findMode" onchange="cmd('find_mode',{value:this.value})">
+          <option value="0">Auto (Bark nếu dùng được, không thì BLE)</option>
+          <option value="1">Chỉ Bark Critical Alert</option>
+          <option value="2">Chỉ BLE HID</option>
+        </select>
+      </div>
+      <label class="toggle"><input id="barkEnabledToggle" type="checkbox" onchange="cmd('bark',{value:this.checked?1:0})"> Bật Bark Critical Alert</label>
+      <div class="row">
+        <label for="barkServer">Máy chủ Bark</label>
+        <input id="barkServer" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.day.app" onchange="saveBarkServer()">
+      </div>
+      <div class="row">
+        <label for="barkKey">Bark key</label>
+        <input id="barkKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Nhập key mới để lưu / thay thế" onkeydown="if(event.key==='Enter'){event.preventDefault();saveBarkKey();}">
+        <button type="button" class="small-btn" onclick="saveBarkKey()">Lưu key</button>
+      </div>
+      <div class="muted small" id="barkInfo">Chưa đọc cấu hình Bark.</div>
+      <label class="toggle"><input id="bleBoostToggle" type="checkbox" onchange="cmd('ble_media_boost',{value:this.checked?1:0})"> Tăng tốc BLE media (connection interval ngắn)</label>
+      <label class="toggle"><input id="findBeepToggle" type="checkbox" onchange="cmd('find_beep',{value:this.checked?1:0})"> Bíp nhẹ qua tai nghe khi tìm máy ESP32</label>
+      <div class="controls">
+        <button type="button" class="primary" onclick="runFindIphone()">Tìm iPhone</button>
+        <button type="button" id="findPlayerButton" onclick="findPlayer()">Tìm máy ESP32 (Find)</button>
+      </div>
+      <p class="muted small">Bark gửi qua worker mạng (không chặn trình phát) với Critical Alert; key chỉ lưu trong NVS và không bao giờ được trả lại qua /api/state. Tìm máy ESP32 sẽ đánh thức màn hình, nháy đèn 100% và bíp nhẹ nếu phát hiện tai nghe và bật tùy chọn bíp. Pin yếu (≤15%) tự tắt Giữ màn hình và bỏ qua Lyric awake.</p>
     </section>
 
     <section class="card" id="ytmCard">
@@ -1033,9 +1094,75 @@ function renderState(s) {
   setVal('lyricFont', s.lyrFont); setVal('lyricColorMode', s.lyrColorMode); setVal('lyricColor2', s.lyrColor2);
   setVal('lyricAppear', s.lyrAppear); setVal('lyricDisappear', s.lyrDisappear); setVal('lyricMotion', s.lyrMotion);
   setVal('lyricSpacing', s.lyrSpacing); setVal('lyricMaxChars', s.lyrMaxChars);
+  setVal('screenTimeout', s.screenTimeout !== undefined ? s.screenTimeout : 60);
+  setVal('findMode', s.findMode !== undefined ? s.findMode : 0);
+  setVal('barkServer', s.barkServer || 'https://api.day.app');
   const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
   setChk('coverToggle', s.cover); setChk('lyricsToggle', s.lyrics); setChk('scroll', s.scroll);
   setChk('lyricUppercase', s.lyrUpper);
+  setChk('caffeineToggle', s.caffeine); setChk('lyricAwakeToggle', s.lyricAwake);
+  setChk('bleToggle', s.bleEnabled); setChk('ancsToggle', s.ancsEnabled); setChk('amsToggle', s.amsEnabled);
+  setChk('barkEnabledToggle', s.barkEnabled); setChk('bleBoostToggle', s.bleMediaBoost);
+  setChk('findBeepToggle', s.findBeep);
+  const caff = $('caffeineToggle');
+  if (caff) {
+    const weak = !!s.weakBattery && !s.caffeine;
+    caff.disabled = weak;
+    caff.title = weak ? 'Pin yếu (≤15%): Giữ màn hình bị tắt để bảo vệ pin.' : '';
+  }
+
+  // iPhone companion status (BLE / ANCS / AMS) and Find My status.
+  const bleOn = !!s.bleEnabled, bleConn = !!s.bleConnected, bleReady = !!s.bleLinkReady;
+  const blePill = $('blePill'), bleInfo = $('bleInfo');
+  if (blePill) {
+    let label = 'Tắt', cls = 'bad';
+    if (bleOn) {
+      if (bleReady) { label = 'Đã kết nối'; cls = 'ok'; }
+      else if (bleConn) { label = 'Đang bảo mật'; cls = 'warn'; }
+      else if (s.bleAdvertising) { label = 'Đang chờ ghép nối'; cls = 'blue'; }
+      else { label = 'Đang khởi động'; cls = 'warn'; }
+    } else if (s.bleOnDemand) { label = 'Tạm bật (tìm iPhone)'; cls = 'warn'; }
+    blePill.textContent = label;
+    blePill.className = 'pill ' + cls;
+  }
+  if (bleInfo) {
+    const parts = [];
+    parts.push(bleOn ? (bleReady ? 'BLE kết nối, HID sẵn sàng' : (bleConn ? 'BLE đã kết nối, đang xác thực/bật HID' : 'BLE đang quảng bá chờ iPhone')) : (s.bleOnDemand ? 'BLE đang bật tạm để tìm iPhone' : 'BLE đang tắt'));
+    parts.push('ANCS ' + (s.bleAncsReady ? 'sẵn sàng' : (s.ancsEnabled ? 'chưa sẵn sàng' : 'tắt')));
+    parts.push('AMS ' + (s.amsEnabled ? (s.bleAmsReady ? 'sẵn sàng' : 'đang chờ') : 'tắt'));
+    parts.push('Thông báo: ' + (s.notificationCount || 0) + ' (' + (s.unreadCount || 0) + ' chưa đọc)');
+    if (s.incomingCall) parts.push('Cuộc gọi đến: ' + (s.incomingCaller || 'iPhone'));
+    bleInfo.textContent = parts.join(' · ');
+  }
+  const barkReady = !!(s.barkEnabled && s.barkConfigured);
+  const findPill = $('findPill'), findInfo = $('findInfo'), barkInfo = $('barkInfo');
+  if (findPill) {
+    let label = 'Chưa cấu hình', cls = 'warn';
+    if (barkReady) { label = 'Bark sẵn sàng'; cls = 'ok'; }
+    else if (s.barkEnabled) { label = 'Thiếu Bark key'; cls = 'bad'; }
+    else if (s.findMode === 2 || s.bleEnabled) { label = 'BLE'; cls = 'blue'; }
+    else if (s.findMode === 1) { label = 'Bark đang tắt'; cls = 'warn'; }
+    else { label = 'Auto'; cls = 'blue'; }
+    findPill.textContent = label;
+    findPill.className = 'pill ' + cls;
+  }
+  if (findInfo) {
+    const modeLabel = s.findMode === 1 ? 'Chỉ Bark' : (s.findMode === 2 ? 'Chỉ BLE' : 'Auto');
+    const parts = ['Chế độ: ' + modeLabel];
+    parts.push(bleReady ? 'BLE sẵn sàng gửi phím tìm iPhone' : (s.bleEnabled ? 'BLE chưa sẵn sàng' : 'BLE đang tắt (sẽ bật tạm 18 giây khi tìm)'));
+    if (s.weakBattery) parts.push('Pin yếu: đã tắt Giữ màn hình, bỏ qua Lyric awake');
+    parts.push(s.displayAsleep ? 'Màn hình đang tắt' : 'Màn hình đang bật');
+    findInfo.textContent = parts.join(' · ');
+  }
+  if (barkInfo) {
+    let line;
+    if (!s.barkConfigured) line = 'Chưa cấu hình Bark: nhập máy chủ và key rồi bấm Lưu key.';
+    else line = 'Bark đã cấu hình trên ' + (s.barkServer || 'https://api.day.app') + ' (key đã lưu, không hiển thị lại).';
+    if (s.barkEnabled && !s.barkConfigured) line = 'Bark đang bật nhưng thiếu key: nhập key để dùng Critical Alert.';
+    if (s.barkBusy) line += ' Đang gửi Critical Alert…';
+    else if (Number(s.barkLastHttp) > 0) line += s.barkLastOk ? (' Lần gửi gần nhất: thành công (HTTP ' + s.barkLastHttp + ').') : (' Lần gửi gần nhất: lỗi (HTTP ' + s.barkLastHttp + ').');
+    barkInfo.textContent = line;
+  }
 
   const wifi = 'IP ' + (s.ip || '—') + ' · ' + (s.wifiConnected
     ? 'Đã kết nối ' + (s.ssid || 'Wi-Fi') + ' (' + s.rssi + ' dBm)'
@@ -1110,6 +1237,48 @@ async function cmd(action, extra) {
     setTimeout(pollState, 150);
     throw e;
   }
+}
+async function resetBlePairing() {
+  if (!confirm('Xóa toàn bộ ghép nối BLE trên máy? iPhone sẽ cần ghép nối lại từ đầu.')) return;
+  try {
+    await cmd('ble_reset_pair');
+    toast('Đã xóa ghép nối BLE. Hãy ghép nối lại iPhone nếu cần.', 4200);
+  } catch (_) {}
+}
+async function runFindIphone() {
+  try {
+    await cmd('find_iphone');
+    toast('Đã gửi yêu cầu tìm iPhone.', 3200);
+  } catch (_) {}
+}
+async function findPlayer() {
+  try {
+    await cmd('find');
+    toast('ESP32 đang phát tín hiệu tìm máy (nháy đèn + bíp nhẹ nếu có tai nghe).', 3600);
+  } catch (_) {}
+}
+async function saveBarkServer() {
+  const el = $('barkServer');
+  if (!el) return;
+  const server = (el.value || '').trim();
+  if (!server) { toast('Nhập máy chủ Bark, ví dụ https://api.day.app'); return; }
+  try {
+    await cmd('bark', { server: server });
+    el.blur();
+    toast('Đã lưu máy chủ Bark.', 2200);
+  } catch (_) {}
+}
+async function saveBarkKey() {
+  const el = $('barkKey');
+  if (!el) return;
+  const key = (el.value || '').trim();
+  if (!key) { toast('Nhập Bark key mới.'); return; }
+  try {
+    await cmd('bark', { key: key });
+    el.value = '';
+    el.blur();
+    toast('Đã lưu Bark key vào NVS (không hiển thị lại).', 3200);
+  } catch (_) {}
 }
 let savedSummaryBusy = false;
 async function refreshSavedSummary(force) {

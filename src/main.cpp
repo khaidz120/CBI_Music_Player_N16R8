@@ -23,6 +23,8 @@
 #include <TJpg_Decoder.h>
 #include <Audio.h>
 #include "web_ui.h"
+#include "ios_companion.h"
+#include "bark_client.h"
 
 namespace Pins {
 constexpr int tftSck = 12, tftMosi = 11, tftCs = 10, tftDc = 9, tftReset = 8, tftBl = 21;
@@ -36,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.3.0";
+constexpr char firmwareVersion[] = "1.4.0";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -141,9 +143,16 @@ void queueNetAction(uint8_t action, const String &ssid = "", const String &passw
   entry.action = action; entry.ssid = ssid; entry.password = password; entry.dueAt = millis() + 150;
 }
 bool nowPlayingView = false;
-bool homeView = true, settingsView = false, radioMenuView = false;
+bool homeView = false, watchfaceView = true, quickShadeView = false, notificationsView = false;
+bool settingsView = false, radioMenuView = false;
 uint8_t homeSelected = 0, settingsSelected = 0, radioSelected = 0;
-uint8_t settingsPage = 0;
+uint8_t quickShadeSelected = 0, notificationsSelected = 0;
+bool notificationDetail = false;
+enum SettingsPage : uint8_t {
+  SETTINGS_HOME = 0, SETTINGS_BLE = 1, SETTINGS_FIND = 2, SETTINGS_DISPLAY = 3,
+  SETTINGS_STORAGE = 4, SETTINGS_ABOUT = 5, SETTINGS_LYRICS = 6
+};
+uint8_t settingsPage = SETTINGS_HOME;
 String uiNotice;
 uint32_t uiNoticeUntil = 0;
 bool lyricsEnabled = true, showLyrics = false;
@@ -163,6 +172,31 @@ uint32_t lastBatterySample = 0;
 uint8_t rememberedVolume = 8;
 bool headphoneDetected = false;
 uint32_t lastHeadphoneSample = 0;
+// Display sleep / keep-awake. caffeine is deliberately RAM-only.
+bool displayAsleep = false, caffeine = false, lyricAwake = false;
+uint16_t screenTimeout = 60;
+// iPhone companion / Find My settings.
+bool bleEnabled = false, ancsEnabled = true, amsEnabled = false, bleBoost = false, findBeep = true;
+uint8_t findMode = 0; // 0 auto, 1 Bark only, 2 BLE only
+bool barkEnabled = false;
+String barkServer = BarkClient::defaultServer;
+String barkKey;
+int barkJobId = 0;
+bool barkBusy = false, barkLastOk = false;
+int barkLastHttp = 0;
+uint32_t barkLastAt = 0;
+// Reverse Find ESP32 alarm (blinking screen + optional gentle headphone beep).
+bool findAlarmActive = false, findBeepStarted = false, findBeepPlaying = false, findBeepFileReady = false;
+uint32_t findAlarmStartedAt = 0, findAlarmUntil = 0, findAlarmNextBlink = 0, findBeepNextAt = 0;
+uint8_t findAlarmPhase = 0;
+int16_t findAlarmSavedVolume = -1;
+constexpr uint32_t findAlarmDurationMs = 30000;
+constexpr char findBeepPath[] = "/.cbi_findbeep.wav";
+// Incoming ANCS notification popup overlay (does not destroy the underlying view).
+bool notifPopupActive = false;
+uint32_t notifPopupUid = 0, notifPopupShownAt = 0, notifPopupSeenSerial = 0;
+uint8_t notifPopupCategory = 0;
+uint32_t callOverlayDismissedUid = 0;
 uint16_t uiBackground() { return themeMode == 1 ? WHITE : themeMode == 2 ? 0x0010 : 0x1082; }
 uint16_t uiPanel() { return themeMode == 1 ? 0xD6FB : themeMode == 2 ? 0x0841 : 0x2104; }
 uint16_t uiText() { return themeMode == 1 ? 0x2104 : themeMode == 2 ? 0xD6FB : WHITE; }
@@ -174,7 +208,7 @@ void showUiNotice(const String &message, uint32_t durationMs) {
   dirty = true;
 }
 struct LyricLine { uint32_t ms; String text; } lyrics[maxLyrics];
-uint32_t lastFrame = 0, lastInput = 0;
+uint32_t lastFrame = 0, lastScreenInput = 0, lastLyricInput = 0;
 uint32_t trackStartedAt = 0;
 uint32_t pausedAt = 0, totalPausedMs = 0;
 int32_t lyricOffsetMs = 0;
@@ -196,6 +230,28 @@ bool parseNonNegIntArg(const String &raw, int &out) {
   long value = 0;
   if (!parseIntArg(raw, value) || value < 0) return false;
   out = (int)value;
+  return true;
+}
+bool parseBoolStrict(const String &raw, bool &out) {
+  if (raw == "1" || raw.equalsIgnoreCase("true") || raw.equalsIgnoreCase("on")) { out = true; return true; }
+  if (raw == "0" || raw.equalsIgnoreCase("false") || raw.equalsIgnoreCase("off")) { out = false; return true; }
+  return false;
+}
+bool isValidScreenTimeout(long value) {
+  return value == 0 || value == 30 || value == 60 || value == 120 || value == 300;
+}
+uint16_t nextScreenTimeout(uint16_t current) {
+  switch (current) {
+    case 0: return 30;
+    case 30: return 60;
+    case 60: return 120;
+    case 120: return 300;
+    default: return 0;
+  }
+}
+bool allDigits(const String &raw) {
+  if (!raw.length()) return false;
+  for (size_t i = 0; i < raw.length(); ++i) if (!isdigit((unsigned char)raw[i])) return false;
   return true;
 }
 String uploadTempPath;
@@ -263,6 +319,9 @@ String utf8FitWidth(const String &value, int16_t maxWidth);
 String marqueeWindowPixels(const String &text, size_t phase, int16_t maxWidth);
 bool argEnabled(const String &value);
 String htmlPageStart();
+bool barkConfigured();
+String lyricDisplayText(const String &raw);
+void closeNotificationPopup();
 
 struct Button { uint8_t pin; bool stableHigh = true, lastRead = true; uint32_t changedAt = 0; };
 Button buttons[] = {{Pins::keyUp}, {Pins::keyDown}, {Pins::keyLeft},
@@ -423,10 +482,220 @@ void togglePause() {
   else { totalPausedMs += millis() - pausedAt; audio.pauseResume(); paused = false; }
 }
 
+bool batteryWeak() {
+  return batteryPercent > 0 && batteryPercent <= 15;
+}
+
+// Backlight policy: stored brightness is always >= 5%; PWM is forced to 0
+// only while displayAsleep. Find ESP32 temporarily blinks at full 100%.
+void applyBacklight() {
+  if (displayAsleep) { ledcWrite(Pins::tftBl, 0); return; }
+  // PWM is never 0 while awake (>=5%); Find ESP32 blinks between 100% and 5%.
+  uint8_t level = findAlarmActive ? (findAlarmPhase ? 100 : 5) : screenBrightness;
+  ledcWrite(Pins::tftBl, (uint32_t)level * 255 / 100);
+}
+
 void setScreenBrightness(uint8_t percent) {
   // Never allow 0%: a fully black panel is hard to recover on-device.
   screenBrightness = constrain(percent, 5, 100);
-  ledcWrite(Pins::tftBl, (uint32_t)screenBrightness * 255 / 100);
+  applyBacklight();
+}
+
+void resetLyricAnimation() {
+  lyricShownIndex = lyricPrevIndex = 0xFFFF;
+  lyricShownAt = lyricPrevAt = 0;
+  titleScrollAt = 0;
+}
+
+void computeLyricIndex(uint32_t nowMs) {
+  if (!lyricCount) { lyricIndex = 0; return; }
+  int64_t elapsedMs = (int64_t)(nowMs - trackStartedAt) - (int64_t)totalPausedMs
+                    - (paused ? (int64_t)(nowMs - pausedAt) : 0) + lyricOffsetMs;
+  if (elapsedMs < 0) elapsedMs = 0;
+  uint32_t elapsed = (uint32_t)elapsedMs;
+  uint16_t idx = lyricIndex;
+  if (idx >= lyricCount) idx = 0;
+  if (elapsed < lyrics[0].ms) idx = 0;
+  else {
+    while (idx > 0 && lyrics[idx].ms > elapsed) --idx;
+    while (idx + 1 < lyricCount && lyrics[idx + 1].ms <= elapsed) ++idx;
+  }
+  lyricIndex = idx;
+}
+
+// A physical first key while asleep is consumed by this wake path; it never
+// reaches navigation. Lyrics visibility is intentionally preserved.
+void wakeDisplay(bool fromUser = true) {
+  uint32_t now = millis();
+  lastScreenInput = now;
+  lastLyricInput = now;
+  if (!displayAsleep) return;
+  displayAsleep = false;
+  applyBacklight();
+  computeLyricIndex(now);
+  resetLyricAnimation();
+  lastFrame = 0;
+  dirty = true;
+  (void)fromUser;
+}
+
+void sleepDisplay() {
+  if (displayAsleep) return;
+  displayAsleep = true;
+  applyBacklight();
+  dirty = false;
+}
+
+// Weak battery forces caffeine off and ignores lyricAwake. Kept here so every
+// UI/API path gets the same policy.
+void enforceBatteryPolicy() {
+  static bool weakNoticeShown = false;
+  if (!batteryWeak()) { weakNoticeShown = false; return; }
+  if (caffeine) {
+    caffeine = false;
+    dirty = true;
+    if (!displayAsleep) { showUiNotice("Pin yếu: tắt Giữ màn hình", 3200); weakNoticeShown = true; }
+  } else if (!weakNoticeShown && !displayAsleep) {
+    showUiNotice("Pin yếu: bỏ qua Lyric thức", 3200);
+    weakNoticeShown = true;
+  }
+}
+
+bool nextTrackIndexSafe(uint8_t &out) {
+  if (!trackCount) return false;
+  if (currentTrackIndex < trackCount) out = (uint8_t)((currentTrackIndex + 1) % trackCount);
+  else out = 0;
+  return true;
+}
+bool prevTrackIndexSafe(uint8_t &out) {
+  if (!trackCount) return false;
+  if (currentTrackIndex < trackCount) out = (uint8_t)((currentTrackIndex + trackCount - 1) % trackCount);
+  else out = (uint8_t)(trackCount - 1);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Reverse Find ESP32: blinking full-bright screen + optional gentle beep.
+// Beep is only generated/played when headphones are detected and findBeep is
+// enabled; it uses a short low-amplitude WAV written to the SD card and played
+// below maxSafeVolume.
+// ---------------------------------------------------------------------------
+bool ensureFindBeepFile() {
+  if (findBeepFileReady) return true;
+  if (!sdReady) return false;
+  const uint32_t sampleRate = 16000, samples = 7200; // 0.45 s, 16-bit mono
+  const uint32_t dataBytes = samples * 2;
+  uint8_t header[44] = {0};
+  auto put16 = [](uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); };
+  auto put32 = [](uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF); p[2] = (uint8_t)((v >> 16) & 0xFF); p[3] = (uint8_t)((v >> 24) & 0xFF); };
+  memcpy(header, "RIFF", 4); put32(header + 4, 36 + dataBytes); memcpy(header + 8, "WAVE", 4);
+  memcpy(header + 12, "fmt ", 4); put32(header + 16, 16); put16(header + 20, 1); put16(header + 22, 1);
+  put32(header + 24, sampleRate); put32(header + 28, sampleRate * 2); put16(header + 32, 2); put16(header + 34, 16);
+  memcpy(header + 36, "data", 4); put32(header + 40, dataBytes);
+  bool ok = true;
+  sdLock();
+  if (!sdReady) { sdUnlock(); return false; }
+  File f = SD.open(findBeepPath, FILE_WRITE);
+  if (!f) { sdUnlock(); return false; }
+  if (f.write(header, sizeof(header)) != sizeof(header)) ok = false;
+  int16_t buf[128];
+  for (uint32_t done = 0; done < samples && ok; ) {
+    size_t n = (size_t)min((uint32_t)128, samples - done);
+    for (size_t i = 0; i < n; ++i) {
+      uint32_t idx = done + (uint32_t)i;
+      float t = (float)idx / (float)sampleRate;
+      float envelope = sinf(3.14159265f * (float)idx / (float)samples);
+      float wave = sinf(2.0f * 3.14159265f * 880.0f * t);
+      buf[i] = (int16_t)(wave * envelope * 2600.0f); // gentle low-amplitude tone
+    }
+    if (f.write((const uint8_t *)buf, n * 2) != n * 2) ok = false;
+    done += (uint32_t)n;
+  }
+  f.close();
+  if (!ok) {
+    if (sdReady) SD.remove(findBeepPath);
+    sdUnlock();
+    return false;
+  }
+  sdUnlock();
+  findBeepFileReady = true;
+  return true;
+}
+
+bool playFindBeepNow() {
+  if (!findAlarmActive || !findBeep || !headphoneDetected) return false;
+  if (!ensureFindBeepFile()) return false;
+  // Keep the beep below maxSafeVolume even if the user had raised music volume.
+  audio.setVolume((uint8_t)min(8, (int)maxSafeVolume - 1));
+  findBeepPlaying = audio.connecttoFS(SD, findBeepPath);
+  return findBeepPlaying;
+}
+
+void startFindAlarm() {
+  uint32_t now = millis();
+  if (displayAsleep) wakeDisplay(false);
+  findAlarmActive = true;
+  findAlarmStartedAt = now;
+  findAlarmUntil = now + findAlarmDurationMs;
+  findAlarmNextBlink = now;
+  findBeepNextAt = now;
+  findAlarmPhase = 0;
+  lastScreenInput = now;
+  lastLyricInput = now;
+  if (findBeep && headphoneDetected && sdReady && !downloadBusy) {
+    if (ensureFindBeepFile()) {
+      if (!findBeepStarted) {
+        findAlarmSavedVolume = (int16_t)audio.getVolume();
+        stopTrack();
+        findBeepStarted = true;
+      }
+      if (playFindBeepNow()) findBeepNextAt = now + 1900;
+    }
+  }
+  applyBacklight();
+  dirty = true;
+}
+
+void stopFindAlarm() {
+  if (!findAlarmActive) return;
+  findAlarmActive = false;
+  findAlarmPhase = 0;
+  findBeepPlaying = false;
+  if (findBeepStarted) {
+    stopTrack();
+    if (findAlarmSavedVolume >= 0) {
+      audio.setVolume((uint8_t)constrain((int)findAlarmSavedVolume, 0, (int)maxSafeVolume));
+    }
+  }
+  findBeepStarted = false;
+  findAlarmSavedVolume = -1;
+  sdLock();
+  if (sdReady && SD.exists(findBeepPath)) SD.remove(findBeepPath);
+  sdUnlock();
+  findBeepFileReady = false;
+  applyBacklight();
+  lastScreenInput = millis();
+  lastLyricInput = lastScreenInput;
+  dirty = true;
+}
+
+void updateFindAlarm(uint32_t now) {
+  if (!findAlarmActive) return;
+  if ((int32_t)(now - findAlarmUntil) >= 0) {
+    stopFindAlarm();
+    if (!displayAsleep) showUiNotice("Đã tắt tìm ESP32", 1800);
+    return;
+  }
+  if ((int32_t)(now - findAlarmNextBlink) >= 0) {
+    findAlarmNextBlink = now + 350;
+    findAlarmPhase ^= 1;
+    applyBacklight();
+    dirty = true;
+  }
+  if (findBeepStarted && (int32_t)(now - findBeepNextAt) >= 0) {
+    findBeepNextAt = now + 1900;
+    playFindBeepNow();
+  }
 }
 
 void sampleBattery() {
@@ -772,20 +1041,21 @@ void drawWifiQr() {
 }
 
 void drawHome() {
-  gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+  gfx->fillScreen(uiBackground()); gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
   gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("CBI MUSIC PLAYER");
-  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40); gfx->print("Choose an app");
-  const char *labels[] = {"MUSIC", "RADIO", "YTMUSIC", "SETTINGS"};
-  const char *sub[] = {"Play music on SD", "Radio presets", "Online search", "Wi-Fi & lyrics"};
-  for (uint8_t i = 0; i < 4; ++i) {
-    int y = 50 + i * 53;
-    gfx->fillRoundRect(8, y, 154, 46, 10, i == homeSelected ? 0x2945 : uiPanel());
-    gfx->drawRoundRect(8, y, 154, 46, 10, i == homeSelected ? uiAccent() : 0x4208);
-    gfx->setTextColor(i == homeSelected ? 0xFFE0 : uiText()); gfx->setCursor(20, y + 18); gfx->print(labels[i]);
-    gfx->setTextColor(uiMuted()); gfx->setCursor(20, y + 36); gfx->print(utf8FitWidth(sub[i], 132));
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40); gfx->print("Ứng dụng");
+  static const char *labels[] = {"MUSIC", "RADIO", "YTMUSIC", "THÔNG BÁO", "CÀI ĐẶT"};
+  static const char *sub[] = {"Nhạc trên thẻ SD", "Đài radio", "Tìm nhạc online", "Thông báo iPhone", "6 nhóm cài đặt"};
+  constexpr uint8_t homeItemCount = sizeof(labels) / sizeof(labels[0]);
+  for (uint8_t i = 0; i < homeItemCount; ++i) {
+    int y = 46 + i * 38;
+    gfx->fillRoundRect(8, y, 154, 34, 9, i == homeSelected ? 0x2945 : uiPanel());
+    gfx->drawRoundRect(8, y, 154, 34, 9, i == homeSelected ? uiAccent() : 0x4208);
+    gfx->setTextColor(i == homeSelected ? 0xFFE0 : uiText()); gfx->setCursor(18, y + 14); gfx->print(labels[i]);
+    gfx->setTextColor(uiMuted()); gfx->setCursor(18, y + 28); gfx->print(utf8FitWidth(sub[i], 136));
   }
-  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 272); gfx->print("UP/DN  SELECT: open");
-  gfx->setCursor(8, 296); gfx->print(WiFi.isConnected() ? "Wi-Fi connected" : "Wi-Fi not connected");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 274); gfx->print("UP/DN chọn  SEL mở");
+  gfx->setCursor(8, 296); gfx->print("LEFT: mặt đồng hồ");
 }
 
 void drawStatusBar(bool lightBackground = false) {
@@ -814,76 +1084,130 @@ void drawStatusBar(bool lightBackground = false) {
   gfx->drawFastHLine(159, 10, 5, sdReady ? icon : 0xF800);
 }
 
+void drawMenuRows(const char *title, const String &subtitle, const String *labels, const String *values,
+                  uint8_t count, uint8_t selected, const char *hint1, const char *hint2,
+                  int16_t top = 56, int16_t rowH = 34) {
+  gfx->fillScreen(uiBackground()); gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print(title);
+  if (subtitle.length()) { gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40); gfx->print(utf8FitWidth(subtitle, 154)); }
+  int16_t panelH = (int16_t)count * rowH + 8;
+  gfx->fillRoundRect(6, top - 4, 158, panelH, 10, uiPanel());
+  for (uint8_t i = 0; i < count; ++i) {
+    int y = top + i * rowH;
+    bool sel = i == selected;
+    if (sel) gfx->fillRoundRect(10, y, 150, rowH - 4, 5, uiAccent());
+    String label = utf8FitWidth(labels[i], values[i].length() ? 88 : 136);
+    gfx->setTextColor(sel ? WHITE : uiText()); gfx->setCursor(15, y + rowH / 2 + 3); gfx->print(label);
+    if (values[i].length()) {
+      String value = utf8FitWidth(values[i], 58);
+      int16_t vx = 156 - textPixelWidth(value);
+      if (vx < 15 + textPixelWidth(label) + 3) vx = 15 + textPixelWidth(label) + 3;
+      gfx->setTextColor(sel ? WHITE : uiAccent()); gfx->setCursor(vx, y + rowH / 2 + 3); gfx->print(value);
+    }
+  }
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 280); gfx->print(utf8FitWidth(hint1, 156));
+  gfx->setCursor(8, 302); gfx->print(utf8FitWidth(hint2, 156));
+}
+
+String timeoutLabel(uint16_t sec) {
+  return sec == 0 ? String("TẮT") : (String(sec) + "s");
+}
+
+String findModeLabel(uint8_t mode) {
+  return mode == 1 ? String("BARK ONLY") : (mode == 2 ? String("BLE ONLY") : String("AUTO"));
+}
+
 void drawSettings() {
-  gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
-  static const char *titles[] = {"SETTINGS", "DISPLAY", "LYRICS", "SOUND", "STORAGE", "ABOUT"};
-  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 20); gfx->print(titles[settingsPage]);
-  if (settingsPage == 0) {
-    static const char *labels[] = {"Wi-Fi & network", "Display & art", "Sound & volume", "Storage & SD", "About player"};
-    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 42); gfx->print("DEVICE PREFERENCES");
-    gfx->fillRoundRect(6, 52, 158, 194, 12, uiPanel());
-    for (uint8_t i = 0; i < 5; ++i) {
-      int y = 59 + i * 36;
-      if (i == settingsSelected) gfx->fillRoundRect(11, y, 148, 32, 6, uiAccent());
-      gfx->setTextColor(i == settingsSelected ? WHITE : uiText()); gfx->setCursor(18, y + 21);
-      gfx->print(utf8FitWidth(labels[i], 122));
-      gfx->setTextColor(i == settingsSelected ? WHITE : uiMuted()); gfx->setCursor(148, y + 21); gfx->print(">");
-      if (i < 4) gfx->drawFastHLine(18, y + 33, 134, uiMuted());
-    }
-    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 276); gfx->print("UP/DN: navigate");
-    gfx->setCursor(8, 300); gfx->print("SEL open LEFT back"); return;
+  gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  if (settingsPage == SETTINGS_HOME) {
+    static const char *labels[] = {"Wi-Fi", "BLE (iPhone)", "Find My", "Màn hình & lyric", "Lưu trữ & thư viện", "Giới thiệu"};
+    static const char *values[] = {"", "", "", "", "", ""};
+    // Show compact status hints on the right of the six groups.
+    String vals[6];
+    vals[0] = WiFi.isConnected() ? "OK" : (playerApEnabled ? "AP" : "OFF");
+    vals[1] = bleEnabled ? (IosCompanion::isConnected() ? "BẬT" : "CHỜ") : "TẮT";
+    vals[2] = barkConfigured() ? (barkEnabled ? "BẬT" : "OFF") : "CHƯA";
+    vals[3] = timeoutLabel(screenTimeout);
+    vals[4] = String(trackCount) + " bài";
+    vals[5] = "v" + String(firmwareVersion);
+    String lbl[6];
+    for (uint8_t i = 0; i < 6; ++i) lbl[i] = labels[i];
+    drawMenuRows("CÀI ĐẶT", "6 NHÓM CÀI ĐẶT", lbl, vals, 6, settingsSelected,
+                 "UP/DN chọn  SEL mở", "LEFT: quay lại", 58, 32);
+    return;
   }
-  if (settingsPage == 1) {
+  if (settingsPage == SETTINGS_BLE) {
+    String lbl[4] = {"Xóa ghép nối", "Thông báo ANCS", "Dịch vụ AMS", "Tăng tốc BLE"};
+    String vals[4];
+    vals[0] = ">";
+    vals[1] = ancsEnabled ? "BẬT" : "TẮT";
+    vals[2] = amsEnabled ? "BẬT" : "TẮT";
+    vals[3] = bleBoost ? "BẬT" : "TẮT";
+    String status = String("BLE: ") + (bleEnabled ? (IosCompanion::isConnected() ? (IosCompanion::isLinkReady() ? "đã kết nối" : "đang bảo mật") : "đang chờ") : "tắt") +
+                   (IosCompanion::isAncsReady() ? " | ANCS OK" : "");
+    drawMenuRows("BLE (iPhone)", status, lbl, vals, 4, settingsSelected,
+                 "SEL: đổi / xóa ghép nối", "LEFT: quay lại", 62, 36);
+    return;
+  }
+  if (settingsPage == SETTINGS_FIND) {
+    String lbl[3] = {"Chế độ tìm iPhone", "Bark Critical Alert", "Chuông khi tìm máy"};
+    String vals[3];
+    vals[0] = findModeLabel(findMode);
+    vals[1] = barkEnabled ? (barkConfigured() ? "BẬT" : "THIẾU KEY") : "TẮT";
+    vals[2] = findBeep ? "BẬT" : "TẮT";
+    String status = String("Bark: ") + (barkConfigured() ? "đã cấu hình" : "chưa có key") +
+                   (WiFi.isConnected() ? " | Wi-Fi OK" : " | Wi-Fi tắt");
+    drawMenuRows("FIND MY", status, lbl, vals, 3, settingsSelected,
+                 "SEL: đổi  (cấu hình Bark trên Web)", "LEFT: quay lại", 62, 38);
+    return;
+  }
+  if (settingsPage == SETTINGS_DISPLAY) {
     static const char *themes[] = {"MIDNIGHT", "LIGHT", "OCEAN"};
-    String rows[] = {String("Theme: ") + themes[themeMode], String("Album art: ") + (showAlbumArt ? "ON" : "OFF"),
-      String("Brightness: ") + screenBrightness + "%", "Lyric settings >"};
-    gfx->fillRoundRect(6, 42, 158, 154, 12, uiPanel());
-    gfx->setTextColor(uiMuted()); gfx->setCursor(16, 61); gfx->print("SCREEN & APPEARANCE");
-    for (uint8_t i = 0; i < 4; ++i) {
-      int y = 69 + i * 30;
-      if (i == settingsSelected) gfx->fillRoundRect(11, y, 148, 27, 5, uiAccent());
-      gfx->setTextColor(i == settingsSelected ? WHITE : uiText()); gfx->setCursor(16, y + 18); gfx->print(rows[i]);
-      if (i < 3) gfx->drawFastHLine(16, y + 28, 137, uiMuted());
-    }
-    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 232); gfx->print("SEL: change/open");
-    gfx->setCursor(8, 258); gfx->print("UP/DN: select row");
-    gfx->setCursor(8, 296); gfx->print("LEFT: back"); return;
+    String lbl[5] = {"Giao diện", "Ảnh bìa", "Hẹn giờ tắt màn", "Lyric thức", "Kiểu lyric"};
+    String vals[5];
+    vals[0] = themes[themeMode % 3];
+    vals[1] = showAlbumArt ? "BẬT" : "TẮT";
+    vals[2] = timeoutLabel(screenTimeout);
+    vals[3] = lyricAwake ? "BẬT" : "TẮT";
+    vals[4] = ">";
+    drawMenuRows("MÀN HÌNH & LYRIC", "Độ sáng & Giữ màn hình ở Quick Shade", lbl, vals, 5, settingsSelected,
+                 "SEL: đổi / mở", "LEFT: quay lại", 62, 32);
+    return;
   }
-  if (settingsPage == 3) {
-    uint8_t maxVol = maxSafeVolume, vol = audio.getVolume();
-    gfx->fillRoundRect(6, 46, 158, 108, 12, uiPanel());
-    gfx->setTextColor(uiMuted()); gfx->setCursor(16, 68); gfx->print("PLAYBACK VOLUME");
-    gfx->setTextColor(uiText()); gfx->setCursor(16, 104); gfx->print("Level: "); gfx->print(vol); gfx->print(" / "); gfx->print(maxVol);
-    gfx->fillRoundRect(16, 122, 138, 8, 4, 0x4208);
-    if (maxVol) gfx->fillRoundRect(16, 122, (uint32_t)vol * 138 / maxVol, 8, 4, 0x4A9F);
-    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 196); gfx->print("UP/DN: volume");
-    gfx->setCursor(8, 224); gfx->print("SEL: mute/unmute");
-    gfx->setCursor(8, 296); gfx->print("LEFT: back"); return;
+  if (settingsPage == SETTINGS_STORAGE) {
+    gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+    gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("LƯU TRỮ & THƯ VIỆN");
+    gfx->fillRoundRect(6, 46, 158, 128, 12, uiPanel());
+    gfx->setTextColor(uiMuted()); gfx->setCursor(16, 68); gfx->print("THẺ SD");
+    gfx->setTextColor(uiText()); gfx->setCursor(16, 96); gfx->print(sdReady ? "Trạng thái: sẵn sàng" : "Trạng thái: chưa gắn");
+    gfx->setCursor(16, 122); gfx->print("Số bài: "); gfx->print(trackCount);
+    gfx->setCursor(16, 148); gfx->print("Thư viện: v"); gfx->print(libraryVersion);
+    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 200); gfx->print("SEL: tải lại thư viện");
+    gfx->setCursor(8, 224); gfx->print("Dùng trang Web để quản lý tệp");
+    gfx->setCursor(8, 296); gfx->print("LEFT: quay lại");
+    return;
   }
-  if (settingsPage == 4) {
-    gfx->fillRoundRect(6, 46, 158, 112, 12, uiPanel());
-    gfx->setTextColor(uiMuted()); gfx->setCursor(16, 68); gfx->print("SD CARD");
-    gfx->setTextColor(uiText()); gfx->setCursor(16, 96); gfx->print(sdReady ? "Status: ready" : "Status: missing");
-    gfx->setCursor(16, 122); gfx->print("Tracks: "); gfx->print(trackCount);
-    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 194); gfx->print("SEL: reload library");
-    gfx->setCursor(8, 296); gfx->print("LEFT: back"); return;
-  }
-  if (settingsPage == 5) {
-    gfx->fillRoundRect(6, 38, 158, 214, 12, uiPanel());
-    gfx->setTextColor(uiAccent()); gfx->setCursor(14, 60); gfx->print("CBI Music v"); gfx->print(firmwareVersion);
+  if (settingsPage == SETTINGS_ABOUT) {
+    gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+    gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("GIỚI THIỆU");
+    gfx->fillRoundRect(6, 34, 158, 228, 12, uiPanel());
+    gfx->setTextColor(uiAccent()); gfx->setCursor(14, 54); gfx->print("CBI Music v"); gfx->print(firmwareVersion);
     gfx->setTextColor(uiText());
-    gfx->setCursor(14, 80); gfx->print("ESP32-S3 N16R8");
-    gfx->setCursor(14, 100); gfx->print("ST7789 170x320");
-    gfx->setCursor(14, 120); gfx->print("PCM5102A I2S DAC");
-    gfx->setTextColor(uiMuted());
+    gfx->setCursor(14, 76); gfx->print("ESP32-S3 N16R8");
+    gfx->setCursor(14, 96); gfx->print("ST7789 170x320");
+    gfx->setCursor(14, 116); gfx->print("PCM5102A I2S DAC");
     String ip = WiFi.isConnected() ? WiFi.localIP().toString() : (playerApEnabled ? String("192.168.4.1") : String("offline"));
-    gfx->setCursor(14, 142); gfx->print(utf8FitWidth(String("IP: ") + ip, 144));
-    gfx->setCursor(14, 162); gfx->print("Heap: "); gfx->print(ESP.getFreeHeap() / 1024); gfx->print(" KB");
-    gfx->setCursor(14, 182); gfx->print("PSRAM: "); gfx->print(ESP.getFreePsram() / 1024); gfx->print(" KB");
-    gfx->setCursor(14, 202); gfx->print("Phones: "); gfx->print(headphoneDetected ? "plugged" : "unplugged");
-    gfx->setCursor(14, 222); gfx->print("AP: "); gfx->print(playerApEnabled ? "on 192.168.4.1" : "off");
-    gfx->setTextColor(0x7BEF); gfx->setCursor(8, 276); gfx->print("LEFT: back"); return;
+    gfx->setCursor(14, 136); gfx->print(utf8FitWidth(String("IP: ") + ip, 144));
+    gfx->setCursor(14, 156); gfx->print("Heap: "); gfx->print(ESP.getFreeHeap() / 1024); gfx->print("K  PSRAM: "); gfx->print(ESP.getFreePsram() / 1024); gfx->print("K");
+    gfx->setTextColor(uiMuted());
+    gfx->setCursor(14, 178); gfx->print("Tai nghe: "); gfx->print(headphoneDetected ? "có" : "không");
+    gfx->setCursor(14, 198); gfx->print("BLE: "); gfx->print(bleEnabled ? (IosCompanion::isConnected() ? "đã kết nối" : "đang chờ") : "tắt");
+    gfx->setCursor(14, 218); gfx->print("Bark: "); gfx->print(barkConfigured() ? "đã cấu hình" : "chưa có key");
+    gfx->setCursor(14, 238); gfx->print("AP: "); gfx->print(playerApEnabled ? "bật" : "tắt");
+    gfx->setTextColor(0x7BEF); gfx->setCursor(8, 296); gfx->print("LEFT: quay lại");
+    return;
   }
+  // SETTINGS_LYRICS: 16-row scrolling lyric style list.
   const String offsetText = (lyricOffsetMs > 0 ? String("+") : String("")) + String(lyricOffsetMs) + " ms";
   constexpr uint8_t lyricSettingCount = 16;
   const uint8_t visibleRows = 7;
@@ -921,8 +1245,10 @@ void drawSettings() {
       default: return offsetText;
     }
   };
-  gfx->fillRoundRect(6, 38, 158, 214, 12, uiPanel());
-  gfx->setTextColor(uiMuted()); gfx->setCursor(16, 54);
+  gfx->fillScreen(uiBackground()); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("KIỂU LYRIC");
+  gfx->fillRoundRect(6, 36, 158, 216, 12, uiPanel());
+  gfx->setTextColor(uiMuted()); gfx->setCursor(16, 52);
   gfx->print("LYRIC STYLE "); gfx->print(settingsSelected + 1); gfx->print("/"); gfx->print(lyricSettingCount);
   uint8_t firstLyricRow = settingsSelected >= visibleRows ? settingsSelected - (visibleRows - 1) : 0;
   if (firstLyricRow + visibleRows > lyricSettingCount) firstLyricRow = lyricSettingCount - visibleRows;
@@ -943,8 +1269,241 @@ void drawSettings() {
     gfx->setTextColor(idx == settingsSelected ? WHITE : uiAccent()); gfx->setCursor(valueX, y + 17); gfx->print(value);
     if (r + 1 < visibleRows && idx + 1 < lyricSettingCount) gfx->drawFastHLine(16, y + 25, 136, uiMuted());
   }
-  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 266); gfx->print("UP/DN L/R change");
-  gfx->setCursor(8, 290); gfx->print("HOLD SEL: back");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 276); gfx->print("UP/DN L/R đổi giá trị");
+  gfx->setCursor(8, 298); gfx->print("HOLD SEL: quay lại");
+}
+
+uint8_t drawWrappedText(const String &textIn, int16_t x, int16_t &y, int16_t maxWidth, int16_t lineHeight, uint8_t maxLines) {
+  String text = textIn;
+  text.replace("\r", "");
+  uint8_t lines = 0;
+  size_t start = 0;
+  while (start <= text.length() && lines < maxLines) {
+    int nl = text.indexOf('\n', start);
+    String para = nl >= 0 ? text.substring(start, nl) : text.substring(start);
+    start = nl >= 0 ? (size_t)nl + 1 : text.length() + 1;
+    if (!para.length()) { y += lineHeight; ++lines; continue; }
+    size_t total = utf8Count(para);
+    size_t pos = 0;
+    while (pos < total && lines < maxLines) {
+      size_t remaining = total - pos;
+      size_t lo = 1, hi = remaining;
+      while (lo < hi) {
+        size_t mid = (lo + hi + 1) / 2;
+        if (textPixelWidth(utf8Window(para, pos, mid)) <= maxWidth) lo = mid; else hi = mid - 1;
+      }
+      String chunk = utf8Window(para, pos, lo);
+      gfx->setCursor(x, y); gfx->print(chunk);
+      y += lineHeight; ++lines; pos += lo;
+    }
+    if (nl < 0) break;
+  }
+  return lines;
+}
+
+String clockHHMMNow() {
+  time_t now = time(nullptr);
+  if (now <= 1700000000) return "--:--";
+  struct tm ti; localtime_r(&now, &ti);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
+  return String(buf);
+}
+
+String bleLocked() {
+  if (IosCompanion::isLinkReady()) return "BLE: đã kết nối";
+  if (IosCompanion::isConnected()) return "BLE: đang bảo mật";
+  return "BLE: đang chờ iPhone";
+}
+
+void drawWatchface() {
+  gfx->fillScreen(uiBackground());
+  gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  time_t now = time(nullptr);
+  struct tm ti;
+  bool hasTime = now > 1700000000 && localtime_r(&now, &ti);
+  String clockText = clockHHMMNow();
+  gfx->setTextSize(3); gfx->setTextColor(uiText());
+  int16_t cw = textPixelWidth(clockText);
+  gfx->setCursor((screenW - cw) / 2, 56); gfx->print(clockText);
+  gfx->setTextSize(1);
+  if (hasTime) {
+    int wd = ti.tm_wday == 0 ? 7 : ti.tm_wday;
+    char dateBuf[24];
+    snprintf(dateBuf, sizeof(dateBuf), "T%d  %02d/%02d/%04d", wd, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
+    String dateText = dateBuf;
+    gfx->setTextColor(uiAccent());
+    gfx->setCursor((screenW - textPixelWidth(dateText)) / 2, 78); gfx->print(dateText);
+  } else {
+    String dateText = "Chưa đồng bộ giờ";
+    gfx->setTextColor(uiMuted());
+    gfx->setCursor((screenW - textPixelWidth(dateText)) / 2, 78); gfx->print(dateText);
+  }
+  String statusLine = String("Pin ") + batteryPercent + "%  " + (WiFi.isConnected() ? "Wi-Fi" : "Offline");
+  gfx->setTextColor(uiText());
+  gfx->setCursor((screenW - textPixelWidth(statusLine)) / 2, 98); gfx->print(statusLine);
+  String bleLine;
+  if (!bleEnabled) bleLine = "BLE Companion: tắt";
+  else if (IosCompanion::isConnected()) bleLine = bleLocked();
+  else bleLine = "BLE: đang chờ iPhone";
+  if (ancsEnabled) {
+    uint8_t unread = IosCompanion::unreadCount();
+    if (unread) bleLine += " • " + String(unread) + " mới";
+  }
+  bleLine = utf8FitWidth(bleLine, 160);
+  gfx->setTextColor(bleEnabled && IosCompanion::isConnected() ? 0x07E0 : uiMuted());
+  gfx->setCursor((screenW - textPixelWidth(bleLine)) / 2, 114); gfx->print(bleLine);
+
+  gfx->fillRoundRect(8, 128, 154, 138, 12, uiPanel());
+  gfx->drawRoundRect(8, 128, 154, 138, 12, uiMuted());
+  gfx->setTextColor(isPlaying ? uiAccent() : uiMuted()); gfx->setCursor(16, 148);
+  gfx->print(isPlaying ? (paused ? "TẠM DỪNG" : (IosCompanion::hasIncomingCall() ? "ĐANG GỌI ĐẾN" : "ĐANG PHÁT")) : "CHƯA PHÁT NHẠC");
+  if (isPlaying) {
+    String title = nowTitle; int slash = title.lastIndexOf('/'); if (slash >= 0) title = title.substring(slash + 1);
+    int dot = title.lastIndexOf('.'); if (dot > 0) title = title.substring(0, dot);
+    title = utf8FitWidth(title.length() ? title : String("Không rõ"), 138);
+    gfx->setTextColor(uiText()); gfx->setCursor(14, 174); gfx->print(title);
+    String artist = utf8FitWidth(nowArtist.length() ? nowArtist : String(ytMusicMode ? "YouTube Music" : (radioMode ? "Radio" : "Thư viện SD")), 138);
+    gfx->setTextColor(uiMuted()); gfx->setCursor(14, 194); gfx->print(artist);
+    gfx->setTextColor(uiAccent());
+    if (showLyrics && lyricCount && lyricIndex < lyricCount) {
+      String lyr = lyricDisplayText(lyrics[lyricIndex].text);
+      if (!lyr.length()) lyr = "(nhạc không lời)";
+      gfx->setCursor(14, 222); gfx->print(utf8FitWidth(lyr, 142));
+    } else {
+      String src = ytMusicMode ? "YouTube Music" : (radioMode ? "Radio" : "Thẻ SD");
+      gfx->setCursor(14, 222); gfx->print(utf8FitWidth(src, 142));
+    }
+    if (!radioMode) {
+      uint32_t size = audio.getFileSize(), pos = audio.getAudioFilePosition();
+      gfx->fillRoundRect(14, 242, 142, 4, 2, 0x4208);
+      if (size) {
+        uint16_t progress = (uint64_t)pos * 142 / size;
+        if (progress > 142) progress = 142;
+        if (progress) gfx->fillRoundRect(14, 242, progress, 4, 2, uiAccent());
+      }
+    }
+    gfx->setTextColor(uiMuted()); gfx->setCursor(14, 260); gfx->print("RIGHT: mở Đang phát");
+  } else {
+    gfx->setTextColor(uiText()); gfx->setCursor(16, 180); gfx->print(utf8FitWidth("Chọn ứng dụng để phát nhạc", 138));
+    gfx->setTextColor(uiMuted()); gfx->setCursor(16, 204); gfx->print("MUSIC • RADIO • YTMUSIC");
+    gfx->setCursor(16, 224); gfx->print("Nhấn SELECT để mở Home");
+    gfx->setCursor(16, 248); gfx->print("UP: Quick Shade");
+  }
+  gfx->setTextColor(uiMuted());
+  gfx->setCursor(8, 284); gfx->print("UP:Shade  DOWN:Notif");
+  gfx->setCursor(8, 304); gfx->print("SEL:Apps RIGHT:Player");
+}
+
+void drawQuickShade() {
+  gfx->fillScreen(uiBackground()); gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("QUICK SHADE");
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40); gfx->print("Điều khiển nhanh");
+  static const char *labels[] = {"Độ sáng", "Tắt tiếng", "Giữ màn hình", "BLE Companion", "Tìm iPhone"};
+  String values[5];
+  values[0] = String(screenBrightness) + "%";
+  values[1] = audio.getVolume() == 0 ? "BẬT" : "TẮT";
+  values[2] = caffeine ? "BẬT" : (batteryWeak() ? "PIN YẾU" : "TẮT");
+  values[3] = bleEnabled ? (IosCompanion::isConnected() ? "BẬT • kết nối" : "BẬT • chờ") : "TẮT";
+  values[4] = findMode == 1 ? "BARK" : (findMode == 2 ? "BLE" : (barkEnabled && barkConfigured() ? "AUTO/BARK" : "AUTO/BLE"));
+  for (uint8_t i = 0; i < 5; ++i) {
+    int y = 52 + i * 39;
+    bool sel = i == quickShadeSelected;
+    gfx->fillRoundRect(8, y, 154, 35, 8, sel ? uiAccent() : uiPanel());
+    gfx->setTextColor(sel ? WHITE : uiText()); gfx->setCursor(14, y + 22);
+    gfx->print(utf8FitWidth(labels[i], 88));
+    String val = utf8FitWidth(values[i], 62);
+    gfx->setTextColor(sel ? WHITE : uiAccent()); gfx->setCursor(156 - textPixelWidth(val), y + 22); gfx->print(val);
+  }
+  gfx->setTextColor(uiMuted());
+  gfx->setCursor(8, 270); gfx->print("UP/DN chọn  SEL đổi/chạy");
+  gfx->setCursor(8, 296); gfx->print("LEFT: quay lại");
+}
+
+String notificationTimeText(const IosCompanion::Notification &note) {
+  time_t ts = note.date > 1700000000 ? (time_t)note.date : (time_t)0;
+  if (ts) {
+    struct tm ti;
+    if (localtime_r(&ts, &ti)) {
+      char buf[8]; snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
+      return String(buf);
+    }
+  }
+  return "";
+}
+
+void drawNotifications() {
+  gfx->fillScreen(uiBackground()); gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 22); gfx->print("THÔNG BÁO");
+  uint8_t count = IosCompanion::notificationCount();
+  if (count && notificationsSelected >= count) notificationsSelected = count - 1;
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 40);
+  gfx->print(String(count) + " thông báo  •  " + String(IosCompanion::unreadCount()) + " chưa đọc");
+  if (!count) {
+    gfx->fillRoundRect(8, 62, 154, 150, 12, uiPanel());
+    gfx->setTextColor(uiText()); gfx->setCursor(18, 98); gfx->print("Chưa có thông báo");
+    gfx->setTextColor(uiMuted());
+    gfx->setCursor(18, 130); gfx->print("Bật BLE + ANCS rồi chia sẻ");
+    gfx->setCursor(18, 150); gfx->print("thông báo trên iPhone.");
+    gfx->setCursor(18, 178); gfx->print("Cuộc gọi đến sẽ có nút");
+    gfx->setCursor(18, 196); gfx->print("Nghe / Từ chối.");
+    gfx->setTextColor(uiMuted()); gfx->setCursor(8, 296); gfx->print("LEFT: quay lại");
+    return;
+  }
+  if (notificationDetail) {
+    IosCompanion::Notification note;
+    if (!IosCompanion::getNotification(notificationsSelected, note)) { notificationDetail = false; dirty = true; return; }
+    String app = note.app.length() ? note.app : String("iPhone");
+    String cat = IosCompanion::categoryLabel(note.category);
+    String timeText = notificationTimeText(note);
+    gfx->fillRoundRect(6, 48, 158, 244, 10, uiPanel());
+    gfx->setTextColor(uiAccent()); gfx->setCursor(14, 68); gfx->print(utf8FitWidth(app, 92));
+    if (timeText.length()) { gfx->setTextColor(uiMuted()); gfx->setCursor(156 - textPixelWidth(timeText), 68); gfx->print(timeText); }
+    gfx->setTextColor(uiMuted()); gfx->setCursor(14, 86); gfx->print(utf8FitWidth(cat, 140));
+    gfx->drawFastHLine(14, 94, 142, uiMuted());
+    int16_t y = 116;
+    gfx->setTextColor(uiText());
+    if (note.title.length()) {
+      y = 116;
+      drawWrappedText(note.title, 14, y, 142, 17, 3);
+      y += 6;
+    }
+    gfx->setTextColor(uiMuted());
+    String body = note.message.length() ? note.message : String("(không có nội dung)");
+    drawWrappedText(body, 14, y, 142, 16, 6);
+    if (note.activeCall) {
+      gfx->setTextColor(0x07E0); gfx->setCursor(14, 262); gfx->print("LEFT: Từ chối  RIGHT: Nghe");
+    }
+    gfx->setTextColor(uiMuted());
+    gfx->setCursor(8, 290); gfx->print("SEL: thu gọn");
+    gfx->setCursor(8, 310); gfx->print("LEFT: quay lại");
+    return;
+  }
+  // Compact list: show 5 rows around selection.
+  const uint8_t visible = 5;
+  uint8_t first = notificationsSelected >= visible ? notificationsSelected - (visible - 1) : 0;
+  if (first + visible > count) first = count > visible ? count - visible : 0;
+  for (uint8_t r = 0; r < visible && first + r < count; ++r) {
+    uint8_t idx = first + r;
+    IosCompanion::Notification note;
+    if (!IosCompanion::getNotification(idx, note)) continue;
+    int y = 50 + r * 46;
+    bool sel = idx == notificationsSelected;
+    gfx->fillRoundRect(6, y, 158, 42, 8, sel ? uiAccent() : uiPanel());
+    String app = note.app.length() ? note.app : String("iPhone");
+    if (note.unread) gfx->fillCircle(15, y + 11, 3, sel ? WHITE : 0xF800);
+    gfx->setTextColor(sel ? WHITE : uiAccent()); gfx->setCursor(23, y + 15);
+    gfx->print(utf8FitWidth(app + " • " + IosCompanion::categoryLabel(note.category), 126));
+    gfx->setTextColor(sel ? WHITE : uiText()); gfx->setCursor(12, y + 29);
+    String title = note.title.length() ? note.title : (note.message.length() ? note.message : String("(thông báo)"));
+    gfx->print(utf8FitWidth(title, 144));
+    gfx->setTextColor(sel ? WHITE : uiMuted()); gfx->setCursor(12, y + 40);
+    if (note.title.length() && note.message.length()) gfx->print(utf8FitWidth(note.message, 144));
+    else gfx->print(" ");
+  }
+  gfx->setTextColor(uiMuted());
+  gfx->setCursor(8, 288); gfx->print("UP/DN chọn  SEL chi tiết");
+  gfx->setCursor(8, 308); gfx->print("LEFT: quay lại");
 }
 
 void drawKeyboard() {
@@ -1989,7 +2548,8 @@ void ytmStartRequest(uint8_t type, const String &query) {
 }
 
 void ytmOpenView() {
-  ytmView = true; homeView = false; settingsView = false; radioMenuView = false;
+  ytmView = true; watchfaceView = false; homeView = false; quickShadeView = false; notificationsView = false;
+  settingsView = false; radioMenuView = false;
   nowPlayingView = false; showLyrics = false;
   ytmQuery = ""; ytmQueryInput = "";
   ytmTrackCount = 0; ytmTrackSelected = 0;
@@ -2171,7 +2731,8 @@ void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn,
   String streamUrl = base + "/stream/" + t.id + ".mp3?t=0";
   String saveUrl = base + "/download/" + t.id + ".mp3";
   String lyricUrl = base + "/lyrics/" + t.id + ".lrc";
-  ytmView = false; homeView = false; settingsView = false; radioMenuView = false;
+  ytmView = false; watchfaceView = false; homeView = false; quickShadeView = false; notificationsView = false;
+  settingsView = false; radioMenuView = false;
   playRadio(streamUrl, t.title, saveUrl);
   if (!isPlaying) {
     if (!replay) ytmView = true;
@@ -4029,7 +4590,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
 // ---------------------------------------------------------------------------
 enum WebJobType : uint8_t {
   JOB_NONE = 0, JOB_ARCHIVE, JOB_RADIO_SEARCH, JOB_AUDIUS_SEARCH,
-  JOB_DOWNLOAD, JOB_AUDIUS_PLAY, JOB_RADIO_PLAY, JOB_SAVE, JOB_SAVE_PROBE
+  JOB_DOWNLOAD, JOB_AUDIUS_PLAY, JOB_RADIO_PLAY, JOB_SAVE, JOB_SAVE_PROBE, JOB_BARK
 };
 enum WebJobState : uint8_t { JOB_EMPTY = 0, JOB_QUEUED, JOB_RUNNING, JOB_DONE, JOB_FAILED };
 constexpr uint8_t maxWebJobs = 4;
@@ -4237,6 +4798,22 @@ void executeWebJob(uint8_t slot) {
         result = "Playing " + displayName;
       }
     }
+  } else if (type == JOB_BARK) {
+    if (!a1.startsWith("http://") && !a1.startsWith("https://")) {
+      finalState = JOB_FAILED; error = "Invalid Bark request"; status = 400;
+    } else {
+      int httpCode = 0;
+      String response;
+      bool sent = BarkClient::sendCritical(a1, httpCode, response);
+      if (sent) {
+        result = "Bark sent";
+        status = httpCode > 0 ? httpCode : 200;
+      } else {
+        finalState = JOB_FAILED;
+        error = "Bark request failed";
+        status = httpCode >= 400 ? httpCode : 502;
+      }
+    }
   } else {
     finalState = JOB_FAILED; error = "Unknown job"; status = 400;
   }
@@ -4249,7 +4826,119 @@ void executeWebJob(uint8_t slot) {
   job.error = error;
   job.status = status;
   job.finishedAt = millis();
+  // The Bark job URL contains the private device key; drop it immediately.
+  if (type == JOB_BARK) job.arg1 = String();
   unlockWebJobs();
+}
+
+bool barkConfigured() {
+  return barkServer.length() > 0 && barkKey.length() > 0;
+}
+
+void applyCompanionSettings() {
+  IosCompanion::setAncsEnabled(ancsEnabled);
+  IosCompanion::setAmsEnabled(amsEnabled);
+  IosCompanion::setMediaBoost(bleBoost);
+  IosCompanion::setBatteryLevel(batteryPercent);
+}
+
+bool setBleEnabled(bool enabled, bool persist = true) {
+  if (enabled) {
+    applyCompanionSettings();
+    if (!IosCompanion::start(true)) return false;
+  } else {
+    IosCompanion::stopPermanent();
+  }
+  bleEnabled = enabled;
+  if (persist) {
+    prefs.begin("cbi-player", false);
+    prefs.putBool("bleEn", bleEnabled);
+    prefs.end();
+  }
+  dirty = true;
+  return true;
+}
+
+bool enqueueBarkCritical(const String &title, const String &body) {
+  if (!barkConfigured()) return false;
+  String url = BarkClient::buildCriticalUrl(barkServer, barkKey, title, body);
+  if (!url.length()) return false;
+  int startStatus = 0;
+  int id = startWebJob(JOB_BARK, url, "", "", startStatus);
+  if (!id) {
+    barkLastOk = false;
+    barkLastHttp = startStatus;
+    barkLastAt = millis();
+    return false;
+  }
+  barkJobId = id;
+  barkBusy = true;
+  barkLastOk = false;
+  barkLastHttp = 0;
+  return true;
+}
+
+void updateBarkJob() {
+  if (!barkBusy || barkJobId <= 0) return;
+  WebJobSnapshot snap;
+  if (!getWebJob(barkJobId, snap)) {
+    barkBusy = false; barkLastOk = false; barkLastAt = millis();
+    return;
+  }
+  if (snap.state == JOB_DONE) {
+    barkBusy = false; barkLastOk = true; barkLastAt = millis();
+    barkLastHttp = snap.status > 0 ? snap.status : 200;
+  } else if (snap.state == JOB_FAILED) {
+    barkBusy = false; barkLastOk = false; barkLastAt = millis();
+    barkLastHttp = snap.status;
+  }
+}
+
+// Returns true when the request was accepted by Bark queue or BLE stack.
+// findMode: 0 Auto (Bark when configured+online, else BLE), 1 Bark only, 2 BLE only.
+bool triggerFindIphone(String *errorOut = nullptr, int *codeOut = nullptr) {
+  auto fail = [&](int code, const char *msg) {
+    if (errorOut) *errorOut = msg;
+    if (codeOut) *codeOut = code;
+    return false;
+  };
+  bool barkUsable = barkEnabled && barkConfigured() && WiFi.isConnected();
+  bool wantBark = false, wantBle = false;
+  if (findMode == 1) wantBark = true;
+  else if (findMode == 2) wantBle = true;
+  else if (barkUsable) wantBark = true;
+  else wantBle = true;
+
+  if (wantBark) {
+    if (!barkEnabled) return fail(409, "Bark Critical Alert chưa bật");
+    if (!barkConfigured()) return fail(409, "Chưa cấu hình Bark server/key");
+    if (!WiFi.isConnected()) return fail(503, "Wi-Fi chưa kết nối");
+    if (!enqueueBarkCritical("Tìm iPhone", "Gọi từ máy nghe nhạc ESP32-S3"))
+      return fail(503, "Không xếp hàng được yêu cầu Bark");
+    if (!displayAsleep) showUiNotice("Đã gửi Bark Critical Alert", 2600);
+    dirty = true;
+    return true;
+  }
+  if (wantBle) {
+    applyCompanionSettings();
+    if (bleEnabled) {
+      if (!IosCompanion::isInitialized() && !IosCompanion::start(true))
+        return fail(500, "Không khởi động được BLE");
+    } else {
+      // BLE disabled: start an 18 s on-demand window and release RAM afterwards.
+      if (!IosCompanion::startOnDemand(18000))
+        return fail(500, "Không bật được BLE tạm thời");
+    }
+    if (!IosCompanion::requestFindIphone())
+      return fail(500, "Không gửi được lệnh tìm iPhone");
+    if (!displayAsleep) {
+      if (IosCompanion::isLinkReady()) showUiNotice("Đã gửi tín hiệu tìm iPhone", 2600);
+      else showUiNotice(bleEnabled ? "Chờ iPhone kết nối BLE" : "BLE tạm bật 18 giây - chờ iPhone", 3200);
+    }
+    dirty = true;
+    return true;
+  }
+  return fail(400, "Chế độ tìm iPhone không hợp lệ");
 }
 
 void networkWorkerTask(void *parameter) {
@@ -4310,6 +4999,24 @@ void startWifiPortal() {
   if (!(ytmServerUrl.startsWith("http://") || ytmServerUrl.startsWith("https://")) || ytmServerUrl.length() > 180) ytmServerUrl = defaultYtmServerUrl;
   ytmActiveBase = ytmNormalizeUrl(prefs.getString("ytmActive", ""));
   ytmPublicUrl = ytmNormalizeUrl(prefs.getString("ytmPublic", ""));
+  // New sleep/wake, BLE companion and Find My preferences.
+  caffeine = false; // intentionally never persisted; always false after reboot
+  uint16_t savedTimeout = prefs.getUShort("scrTimeout", 60);
+  screenTimeout = isValidScreenTimeout((long)savedTimeout) ? savedTimeout : 60;
+  lyricAwake = prefs.getBool("lyricAwake", false);
+  bleEnabled = prefs.getBool("bleEn", false);
+  ancsEnabled = prefs.getBool("ancsEn", true);
+  amsEnabled = prefs.getBool("amsEn", false);
+  bleBoost = prefs.getBool("bleBoost", false);
+  findBeep = prefs.getBool("findBeep", true);
+  findMode = prefs.getUChar("findMode", 0) % 3;
+  barkEnabled = prefs.getBool("barkEn", false);
+  String savedBarkSrv = prefs.getString("barkSrv", BarkClient::defaultServer);
+  barkServer = BarkClient::normalizeServer(savedBarkSrv);
+  if (!barkServer.length()) barkServer = BarkClient::defaultServer;
+  barkKey = prefs.getString("barkKey", "");
+  barkKey.trim();
+  if (barkKey.length() > 128) barkKey.remove(128);
   prefs.end();
   setVolumeLevel(savedVolume, false);
   playerApEnabled = !apDisabled;
@@ -4350,6 +5057,54 @@ void startWifiPortal() {
     state["ytmActive"] = ytmActiveBase;
     state["ytmPublic"] = ytmPublicUrl;
     state["downloading"] = downloadBusy.load();
+    state["bleEnabled"] = bleEnabled;
+    state["bleConnected"] = IosCompanion::isConnected();
+    state["bleLinkReady"] = IosCompanion::isLinkReady();
+    state["bleAdvertising"] = IosCompanion::isAdvertising();
+    state["bleOnDemand"] = IosCompanion::isOnDemandActive();
+    state["ancsEnabled"] = ancsEnabled;
+    state["amsEnabled"] = amsEnabled;
+    state["bleAncsReady"] = IosCompanion::isAncsReady();
+    state["bleAmsReady"] = IosCompanion::isAmsReady();
+    state["findMode"] = findMode;
+    state["bleMediaBoost"] = bleBoost;
+    state["findBeep"] = findBeep;
+    state["barkEnabled"] = barkEnabled;
+    state["barkConfigured"] = barkConfigured();
+    state["barkServer"] = barkServer;
+    state["barkBusy"] = barkBusy;
+    state["barkLastOk"] = barkLastOk;
+    state["barkLastHttp"] = barkLastHttp;
+    state["caffeine"] = caffeine;
+    state["weakBattery"] = batteryWeak();
+    state["screenTimeout"] = screenTimeout;
+    state["lyricAwake"] = lyricAwake;
+    state["displayAsleep"] = displayAsleep;
+    state["notificationCount"] = IosCompanion::notificationCount();
+    state["unreadCount"] = IosCompanion::unreadCount();
+    state["incomingCall"] = IosCompanion::hasIncomingCall();
+    if (IosCompanion::hasIncomingCall()) {
+      IosCompanion::Notification callNote;
+      if (IosCompanion::getNotificationByUid(IosCompanion::incomingCallUid(), callNote)) {
+        state["incomingCaller"] = callNote.title.length() ? callNote.title : (callNote.app.length() ? callNote.app : String("iPhone"));
+      }
+    }
+    JsonArray notificationArray = state["notifications"].to<JsonArray>();
+    for (uint8_t i = 0; i < IosCompanion::notificationCount(); ++i) {
+      IosCompanion::Notification note;
+      if (!IosCompanion::getNotification(i, note)) continue;
+      JsonObject item = notificationArray.add<JsonObject>();
+      item["uid"] = note.uid;
+      item["app"] = note.app;
+      item["title"] = note.title;
+      item["message"] = note.message;
+      item["category"] = note.category;
+      item["categoryLabel"] = IosCompanion::categoryLabel(note.category);
+      item["unread"] = note.unread;
+      item["activeCall"] = note.activeCall;
+      item["date"] = note.date;
+      item["receivedAt"] = note.receivedAt;
+    }
     JsonArray savedArray = state["saved"].to<JsonArray>();
     for (uint8_t i = 0; i < savedWifiCount; ++i) {
       JsonObject item = savedArray.add<JsonObject>(); item["index"] = i; item["ssid"] = savedWifiSsids[i];
@@ -4391,27 +5146,37 @@ void startWifiPortal() {
   });
   server.on("/api/control", HTTP_POST, [] {
     String action = server.arg("action");
+    auto requireBoolArg = [&](bool &out) -> bool {
+      if (!server.hasArg("value")) { sendJsonError(400, "missing_value", "Thiếu giá trị."); return false; }
+      String raw = server.arg("value");
+      if (!parseBoolStrict(raw, out)) { sendJsonError(400, "invalid_value", "Giá trị phải là 0/1."); return false; }
+      return true;
+    };
+    auto persistBool = [&](const char *key, bool value) {
+      prefs.begin("cbi-player", false); prefs.putBool(key, value); prefs.end();
+    };
     if (action == "play") {
-      if (downloadBusy) { server.send(409, "text/plain", "Download in progress"); return; }
+      if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
       int index = -1;
       if (!server.hasArg("index") || !parseNonNegIntArg(server.arg("index"), index)) {
-        server.send(400, "text/plain", "Invalid track index"); return;
+        sendJsonError(400, "invalid_index", "Chỉ số bài không hợp lệ."); return;
       }
-      if (!sdReady || index < 0 || index >= trackCount) { server.send(400, "text/plain", "Invalid track"); return; }
+      if (!sdReady || index < 0 || index >= trackCount) { sendJsonError(400, "invalid_track", "Bài hát không hợp lệ."); return; }
       playTrack(index);
     } else if (action == "toggle") togglePause();
     else if (action == "stop") stopTrack();
     else if (action == "next" || action == "previous") {
-      if (downloadBusy) { server.send(409, "text/plain", "Download in progress"); return; }
-      if (radioMode) { server.send(409, "text/plain", "Not available in radio mode"); return; }
-      if (!trackCount) { server.send(400, "text/plain", "No local tracks"); return; }
-      if (action == "next") playTrack((currentTrackIndex + 1) % trackCount);
-      else playTrack((currentTrackIndex + trackCount - 1) % trackCount);
+      if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+      if (radioMode) { sendJsonError(409, "not_available", "Không dùng được khi phát radio."); return; }
+      if (!trackCount) { sendJsonError(400, "no_tracks", "Chưa có bài hát trên thẻ SD."); return; }
+      uint8_t idx = 0;
+      bool ok = action == "next" ? nextTrackIndexSafe(idx) : prevTrackIndexSafe(idx);
+      if (ok) playTrack(idx);
     }
     else if (action == "volume") {
       long numeric = 0;
       if (!server.hasArg("value") || !parseIntArg(server.arg("value"), numeric)) {
-        server.send(400, "text/plain", "Invalid value"); return;
+        sendJsonError(400, "invalid_value", "Âm lượng không hợp lệ."); return;
       }
       setVolumeLevel((int)constrain(numeric, (long)0, (long)maxSafeVolume), true);
     }
@@ -4423,7 +5188,7 @@ void startWifiPortal() {
              action == "lyrcolor2" || action == "lyrappear" || action == "lyrdisappear" ||
              action == "lyrmotion" || action == "lyrspacing" || action == "lyrmaxchars" ||
              action == "lyrupper") {
-      if (!server.hasArg("value")) { server.send(400, "text/plain", "Missing value"); return; }
+      if (!server.hasArg("value")) { sendJsonError(400, "missing_value", "Thiếu giá trị."); return; }
       String value = server.arg("value");
       bool numericAction = action == "theme" || action == "brightness" || action == "offset" ||
                            action == "scale" || action == "lyrcolor" || action == "lyrfont" ||
@@ -4432,7 +5197,7 @@ void startWifiPortal() {
                            action == "lyrmaxchars";
       long numeric = 0;
       if (numericAction && !parseIntArg(value, numeric)) {
-        server.send(400, "text/plain", "Invalid value"); return;
+        sendJsonError(400, "invalid_value", "Giá trị không hợp lệ."); return;
       }
       if (action == "theme") { themeMode = constrain((int)numeric, 0, 2); prefs.begin("cbi-player", false); prefs.putUChar("theme", themeMode); prefs.end(); }
       else if (action == "brightness") { setScreenBrightness(constrain((int)numeric, 5, 100)); prefs.begin("cbi-player", false); prefs.putUChar("brightness", screenBrightness); prefs.end(); }
@@ -4456,8 +5221,8 @@ void startWifiPortal() {
       lyricShownIndex = lyricPrevIndex = 0xFFFF;
     }
     else if (action == "rescan") {
-      if (downloadBusy) { server.send(409, "text/plain", "Download in progress"); return; }
-      if (!sdReady) { server.send(503, "text/plain", "SD unavailable"); return; }
+      if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
+      if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
       if (isPlaying && !radioMode) stopTrack();
       pendingLibraryRescan = true;
     }
@@ -4466,30 +5231,30 @@ void startWifiPortal() {
     else if (action == "saved_wifi") {
       int index = -1;
       if (!server.hasArg("index") || !parseNonNegIntArg(server.arg("index"), index) || index >= savedWifiCount) {
-        server.send(400, "text/plain", "Invalid saved network"); return;
+        sendJsonError(400, "invalid_network", "Mạng đã lưu không hợp lệ."); return;
       }
       queueNetAction(2, savedWifiSsids[index]);
     }
     else if (action == "saved_wifi_delete") {
       int index = -1;
       if (!server.hasArg("index") || !parseNonNegIntArg(server.arg("index"), index) || index >= savedWifiCount) {
-        server.send(400, "text/plain", "Invalid saved network"); return;
+        sendJsonError(400, "invalid_network", "Mạng đã lưu không hợp lệ."); return;
       }
       deleteSavedWifi(index);
     }
     else if (action == "wifi") {
       String reqSsid = server.arg("ssid");
       String reqPassword = server.arg("password");
-      if (!reqSsid.length()) { server.send(400, "text/plain", "SSID required"); return; }
+      if (!reqSsid.length()) { sendJsonError(400, "missing_ssid", "Cần nhập tên Wi-Fi (SSID)."); return; }
       if (reqSsid.length() > 32 || reqPassword.length() > 63) {
-        server.send(400, "text/plain", "SSID max 32 bytes, password max 63 bytes"); return;
+        sendJsonError(400, "invalid_wifi", "SSID tối đa 32 byte, mật khẩu tối đa 63 byte."); return;
       }
       queueNetAction(1, reqSsid, reqPassword);
     }
     else if (action == "ytm_server") {
       String value = ytmNormalizeServerInput(server.arg("value"));
       if (!value.length()) {
-        server.send(400, "text/plain", "Invalid server IP or link"); return;
+        sendJsonError(400, "invalid_server", "Địa chỉ máy chủ không hợp lệ."); return;
       }
       ytmServerUrl = value;
       prefs.begin("cbi-player", false); prefs.putString("ytmServer", ytmServerUrl); prefs.end();
@@ -4501,13 +5266,13 @@ void startWifiPortal() {
       String lyricUrl = server.arg("lyricUrl");
       String coverUrl = server.arg("coverUrl");
       artist.trim();
-      if (!url.startsWith("http://") && !url.startsWith("https://")) { server.send(400, "text/plain", "Invalid stream URL"); return; }
-      if (!WiFi.isConnected()) { server.send(503, "text/plain", "Wi-Fi is not connected"); return; }
+      if (!url.startsWith("http://") && !url.startsWith("https://")) { sendJsonError(400, "invalid_url", "URL stream không hợp lệ."); return; }
+      if (!WiFi.isConnected()) { sendJsonError(503, "wifi_offline", "Wi-Fi chưa kết nối."); return; }
       if (!(saveUrl.startsWith("http://") || saveUrl.startsWith("https://"))) saveUrl = "";
       if (!(lyricUrl.startsWith("http://") || lyricUrl.startsWith("https://"))) lyricUrl = "";
       if (!(coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) || coverUrl.length() > 256) coverUrl = "";
       playRadio(url, name.length() ? name : String("YouTube Music"), saveUrl);
-      if (!isPlaying) { server.send(502, "text/plain", "Could not play stream URL"); return; }
+      if (!isPlaying) { sendJsonError(502, "stream_failed", "Không phát được URL stream."); return; }
       currentLyricUrl = lyricUrl;
       if (artist.length()) nowArtist = artist;
       ytMusicMode = true;
@@ -4515,7 +5280,147 @@ void startWifiPortal() {
       if (lyricsEnabled) requestStreamLyrics(nowTitle, nowArtist, lyricUrl);
       dirty = true;
     }
-    else { server.send(400, "text/plain", "Unknown action"); return; }
+    // ---- iPhone companion controls ----
+    else if (action == "ble") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      if (!setBleEnabled(enabled)) {
+        sendJsonError(500, "ble_start_failed", "Không khởi động được BLE Companion."); return;
+      }
+      if (!enabled) { closeNotificationPopup(); IosCompanion::dismissCall(); callOverlayDismissedUid = 0; }
+    }
+    else if (action == "ble_reset_pair") {
+      bool ok = IosCompanion::resetPairing();
+      if (!ok) { sendJsonError(500, "ble_reset_failed", "Không xóa được ghép nối BLE."); return; }
+      closeNotificationPopup();
+      callOverlayDismissedUid = 0;
+      notificationsSelected = 0; notificationDetail = false;
+    }
+    else if (action == "ancs") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      ancsEnabled = enabled;
+      IosCompanion::setAncsEnabled(enabled);
+      persistBool("ancsEn", enabled);
+      if (!enabled) { closeNotificationPopup(); IosCompanion::dismissCall(); callOverlayDismissedUid = 0; }
+    }
+    else if (action == "ams") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      amsEnabled = enabled;
+      IosCompanion::setAmsEnabled(enabled);
+      persistBool("amsEn", enabled);
+    }
+    else if (action == "find_mode") {
+      long mode = -1;
+      if (!server.hasArg("value") || !parseIntArg(server.arg("value"), mode) || mode < 0 || mode > 2) {
+        sendJsonError(400, "invalid_find_mode", "Chế độ tìm iPhone phải là 0 (Auto), 1 (Bark) hoặc 2 (BLE)."); return;
+      }
+      findMode = (uint8_t)mode;
+      prefs.begin("cbi-player", false); prefs.putUChar("findMode", findMode); prefs.end();
+    }
+    else if (action == "bark") {
+      bool hasValue = server.hasArg("value");
+      bool hasServer = server.hasArg("server");
+      bool hasKey = server.hasArg("key");
+      if (!hasValue && !hasServer && !hasKey) {
+        sendJsonError(400, "missing_value", "Cần value, server hoặc key cho Bark."); return;
+      }
+      // Validate every supplied field before persisting anything so an invalid
+      // server/key can never leave half-applied Bark settings behind.
+      bool newEnabled = barkEnabled;
+      String newServer = barkServer;
+      String newKey = barkKey;
+      if (hasValue && !parseBoolStrict(server.arg("value"), newEnabled)) {
+        sendJsonError(400, "invalid_value", "Giá trị bật/tắt Bark phải là 0/1."); return;
+      }
+      if (hasServer) {
+        newServer = BarkClient::normalizeServer(server.arg("server"));
+        if (!newServer.length()) {
+          sendJsonError(400, "invalid_bark_server", "Máy chủ Bark không hợp lệ."); return;
+        }
+      }
+      if (hasKey) {
+        newKey = server.arg("key");
+        newKey.trim();
+        if (newKey.length() > 128) {
+          sendJsonError(400, "invalid_bark_key", "Bark key tối đa 128 ký tự."); return;
+        }
+        for (size_t i = 0; i < newKey.length(); ++i) {
+          uint8_t c = (uint8_t)newKey[i];
+          if (c <= 0x20 || c == 0x7F) {
+            sendJsonError(400, "invalid_bark_key", "Bark key không được chứa khoảng trắng/ký tự điều khiển."); return;
+          }
+        }
+      }
+      if (hasValue) { barkEnabled = newEnabled; persistBool("barkEn", barkEnabled); }
+      if (hasServer) {
+        barkServer = newServer;
+        prefs.begin("cbi-player", false); prefs.putString("barkSrv", barkServer); prefs.end();
+      }
+      if (hasKey) {
+        barkKey = newKey;
+        prefs.begin("cbi-player", false); prefs.putString("barkKey", barkKey); prefs.end();
+      }
+    }
+    else if (action == "ble_media_boost") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      bleBoost = enabled;
+      IosCompanion::setMediaBoost(enabled);
+      persistBool("bleBoost", enabled);
+    }
+    else if (action == "find_beep") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      findBeep = enabled;
+      persistBool("findBeep", enabled);
+    }
+    else if (action == "caffeine") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      if (enabled && batteryWeak()) {
+        caffeine = false;
+        sendJsonError(409, "weak_battery", "Pin yếu: không thể bật Giữ màn hình."); return;
+      }
+      caffeine = enabled;
+      if (enabled) {
+        if (displayAsleep) wakeDisplay(false);
+        lastScreenInput = millis();
+      }
+    }
+    else if (action == "screen_timeout") {
+      if (!server.hasArg("value")) { sendJsonError(400, "missing_value", "Thiếu giá trị hẹn giờ tắt màn hình."); return; }
+      String raw = server.arg("value");
+      if (!allDigits(raw) || raw.length() > 6) {
+        sendJsonError(400, "invalid_screen_timeout", "Hẹn giờ phải là số nguyên không âm thuộc {0,30,60,120,300}."); return;
+      }
+      long seconds = raw.toInt();
+      if (!isValidScreenTimeout(seconds)) {
+        sendJsonError(400, "invalid_screen_timeout", "Hẹn giờ phải thuộc {0,30,60,120,300}."); return;
+      }
+      screenTimeout = (uint16_t)seconds;
+      prefs.begin("cbi-player", false); prefs.putUShort("scrTimeout", screenTimeout); prefs.end();
+      lastScreenInput = millis();
+    }
+    else if (action == "lyric_awake") {
+      bool enabled = false;
+      if (!requireBoolArg(enabled)) return;
+      lyricAwake = enabled;
+      persistBool("lyricAwake", enabled);
+      if (enabled && batteryWeak() && !displayAsleep) showUiNotice("Pin yếu: sẽ bỏ qua Lyric thức", 2600);
+    }
+    else if (action == "find_iphone") {
+      String err; int code = 0;
+      if (!triggerFindIphone(&err, &code)) {
+        sendJsonError(code > 0 ? code : 503, "find_iphone_failed", err.length() ? err : String("Không gửi được tín hiệu tìm iPhone.")); return;
+      }
+    }
+    else if (action == "find") {
+      if (findAlarmActive) stopFindAlarm();
+      startFindAlarm();
+    }
+    else { sendJsonError(400, "unknown_action", "Hành động không được hỗ trợ."); return; }
     dirty = true; server.send(200, "application/json", "{\"ok\":true}");
   });
   server.on("/cover", HTTP_GET, [] {
@@ -5227,10 +6132,11 @@ void playTrack(uint8_t index) {
   if (!sdReady || trackCount == 0) return;
   bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
   stopTrack();
-  homeView = settingsView = radioMenuView = false;
+  watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
   selected = index % trackCount;
   currentTrackIndex = selected;
-  lastInput = millis();
+  lastScreenInput = lastLyricInput = millis();
+  resetLyricAnimation();
   String trackPath = sdPath(tracks[selected]);
   currentTrackPath = trackPath;
   currentLrcRaw = "";
@@ -5278,8 +6184,9 @@ bool playSdFile(const String &pathIn) {
   }
   bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
   stopTrack();
-  homeView = settingsView = radioMenuView = false;
-  lastInput = millis();
+  watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
+  lastScreenInput = lastLyricInput = millis();
+  resetLyricAnimation();
   if (foundIndex >= 0) { selected = (uint8_t)foundIndex; currentTrackIndex = (uint8_t)foundIndex; }
   else { selected = 0; currentTrackIndex = 255; } // -1: not in tracks[], so the "Đang phát" label is not wrongly pinned to track #1
   currentTrackPath = trackPath;
@@ -5322,8 +6229,9 @@ void playRadio(const String &url, const String &name, const String &saveUrl) {
   if (!WiFi.isConnected()) return;
   stopTrack();
   ytMusicMode = false;
-  homeView = settingsView = radioMenuView = false;
-  lastInput = millis();
+  watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
+  lastScreenInput = lastLyricInput = millis();
+  resetLyricAnimation();
   rememberRecentSource(saveUrl.length() ? saveUrl : url, name);
   radioMode = true; nowTitle = name.length() ? name : String("Radio stream"); nowArtist = "Radio";
   currentSourceUrl = url; currentSaveUrl = saveUrl; currentLyricUrl = ""; currentLrcRaw = "";
@@ -5785,7 +6693,7 @@ bool drawJpegCover(const String &jpgPath, const String &memData, const char *&co
   return true;
 }
 
-void drawScreen() {
+void drawScreenBase() {
   const uint16_t bg = uiBackground();
   gfx->setFont(u8g2_font_unifont_t_vietnamese1);
   if (wifiUi == WIFI_UI_MENU) { drawWifiMenu(); drawStatusBar(); dirty = false; return; }
@@ -5799,6 +6707,9 @@ void drawScreen() {
     else drawYtmSearch();
     drawStatusBar(); dirty = false; return;
   }
+  if (watchfaceView) { drawWatchface(); drawStatusBar(); dirty = false; return; }
+  if (quickShadeView) { drawQuickShade(); drawStatusBar(); dirty = false; return; }
+  if (notificationsView) { drawNotifications(); drawStatusBar(); dirty = false; return; }
   if (showLyrics && lyricCount && nowPlayingView) {
     gfx->fillScreen(bg);
     int64_t elapsedMs = (int64_t)(millis() - trackStartedAt) - (int64_t)totalPausedMs
@@ -5940,6 +6851,7 @@ void drawScreen() {
         if (ytmCoverJpeg.length() >= 3) hasCover = drawJpegCover("", ytmCoverJpeg, coverMessage);
       } else if (!radioMode && trackCount) {
         uint8_t coverIndex = currentTrackIndex < trackCount ? currentTrackIndex : selected;
+        if (coverIndex >= trackCount) coverIndex = 0;
         String coverTrack = currentTrackPath.length() ? currentTrackPath : tracks[coverIndex];
         String jpg = findCoverFilePath(coverTrack);
         if (jpg.length()) hasCover = drawJpegCover(jpg, "", coverMessage);
@@ -6009,6 +6921,110 @@ void drawScreen() {
   drawStatusBar(); dirty = false;
 }
 
+bool activeCallOverlay() {
+  if (!IosCompanion::hasIncomingCall()) return false;
+  uint32_t uid = IosCompanion::incomingCallUid();
+  return uid != 0 && uid != callOverlayDismissedUid;
+}
+
+void closeNotificationPopup() {
+  if (!notifPopupActive) return;
+  notifPopupActive = false;
+  notifPopupUid = 0;
+  dirty = true;
+}
+
+void drawCallOverlay() {
+  gfx->fillScreen(uiBackground());
+  gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(0x07E0); gfx->setCursor(8, 24); gfx->print("CUỘC GỌI ĐẾN");
+  uint32_t uid = IosCompanion::incomingCallUid();
+  IosCompanion::Notification note;
+  String caller = "iPhone", sub = "Điện thoại";
+  if (IosCompanion::getNotificationByUid(uid, note)) {
+    if (note.title.length()) caller = note.title;
+    else if (note.app.length()) caller = note.app;
+    if (note.app.length()) sub = note.app;
+  }
+  gfx->fillRoundRect(8, 42, 154, 140, 12, uiPanel());
+  gfx->fillCircle(85, 84, 22, 0x05E0);
+  gfx->setTextColor(0x0841); gfx->setCursor(79, 91); gfx->print("☎");
+  gfx->setTextColor(uiText());
+  int16_t y = 128;
+  drawWrappedText(utf8FitWidth(caller, 140), 16, y, 140, 18, 2);
+  gfx->setTextColor(uiMuted()); gfx->setCursor(16, 166); gfx->print(utf8FitWidth(sub, 136));
+  // Positive / Negative ANCS controls with explicit physical key labels.
+  gfx->fillRoundRect(8, 204, 74, 62, 10, 0xD800);
+  gfx->setTextColor(WHITE); gfx->setCursor(26, 228); gfx->print("TỪ CHỐI");
+  gfx->setCursor(30, 252); gfx->print("LEFT");
+  gfx->fillRoundRect(88, 204, 74, 62, 10, 0x05E0);
+  gfx->setTextColor(0x0841); gfx->setCursor(108, 228); gfx->print("NGHE");
+  gfx->setCursor(112, 252); gfx->print("RIGHT");
+  gfx->setTextColor(uiMuted());
+  gfx->setCursor(8, 290); gfx->print("SEL/UP/DN: ẩn thông báo gọi");
+  gfx->setCursor(8, 310); gfx->print("Cuộc gọi vẫn ở mục Thông báo");
+}
+
+void drawNotificationPopup() {
+  IosCompanion::Notification note;
+  if (!IosCompanion::getNotificationByUid(notifPopupUid, note)) return;
+  uint16_t bg = uiBackground();
+  gfx->fillScreen(bg);
+  gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(uiAccent()); gfx->setCursor(8, 26); gfx->print("THÔNG BÁO MỚI");
+  String cat = IosCompanion::categoryLabel(note.category);
+  if (note.activeCall) cat = "Cuộc gọi đến";
+  gfx->setTextColor(uiMuted()); gfx->setCursor(8, 44); gfx->print(utf8FitWidth(cat, 100));
+  String timeText = notificationTimeText(note);
+  if (timeText.length()) gfx->setCursor(154 - textPixelWidth(timeText), 44); gfx->print(timeText);
+  gfx->fillRoundRect(6, 56, 158, 216, 12, uiPanel());
+  String app = note.app.length() ? note.app : String("iPhone");
+  gfx->setTextColor(uiAccent()); gfx->setCursor(14, 78); gfx->print(utf8FitWidth(app, 142));
+  gfx->drawFastHLine(14, 88, 142, uiMuted());
+  int16_t y = 110;
+  gfx->setTextColor(uiText());
+  if (note.title.length()) {
+    drawWrappedText(note.title, 14, y, 142, 18, 3);
+    y += 4;
+  }
+  gfx->setTextColor(uiText());
+  String body = note.message.length() ? note.message : String("(không có nội dung)");
+  if (y < 252) drawWrappedText(body, 14, y, 142, 16, 7);
+  gfx->setTextColor(uiMuted());
+  gfx->setCursor(8, 296); gfx->print("Nhấn phím bất kỳ để đóng");
+}
+
+void drawFindAlarmOverlay() {
+  uint16_t bg = findAlarmPhase ? 0xF800 : 0x3000;
+  gfx->fillScreen(bg);
+  gfx->setFont(u8g2_font_unifont_t_vietnamese1); gfx->setTextSize(1);
+  gfx->setTextColor(findAlarmPhase ? 0x0841 : WHITE);
+  gfx->setTextSize(2);
+  String title = "TÌM ESP32";
+  gfx->setCursor((screenW - textPixelWidth(title)) / 2, 110); gfx->print(title);
+  gfx->setTextSize(1);
+  String l2 = "Đèn nháy 100% • tìm máy";
+  gfx->setCursor((screenW - textPixelWidth(l2)) / 2, 160); gfx->print(l2);
+  String l3 = findBeepStarted ? "Đang phát tiếng bíp nhẹ" : "Cắm tai nghe để nghe bíp";
+  gfx->setCursor((screenW - textPixelWidth(l3)) / 2, 184); gfx->print(utf8FitWidth(l3, 160));
+  String l4 = "Nhấn phím để tắt";
+  gfx->setCursor((screenW - textPixelWidth(l4)) / 2, 252); gfx->print(l4);
+}
+
+void drawTopOverlays() {
+  // Find ESP32 alarm is the highest-priority overlay so its blinking screen
+  // and stop key are never hidden by a notification or call card.
+  if (findAlarmActive) drawFindAlarmOverlay();
+  else if (activeCallOverlay()) drawCallOverlay();
+  else if (notifPopupActive) drawNotificationPopup();
+}
+
+void drawScreen() {
+  drawScreenBase();
+  drawTopOverlays();
+  dirty = false;
+}
+
 void drawUiNoticeOverlay() {
   if (!uiNotice.length() || (int32_t)(millis() - uiNoticeUntil) >= 0) return;
   gfx->setFont(u8g2_font_unifont_t_vietnamese1);
@@ -6028,8 +7044,70 @@ void adjustLyricOffset(int32_t delta) {
   dirty = true;
 }
 
+void showWatchface() {
+  watchfaceView = true; homeView = false; quickShadeView = false; notificationsView = false;
+  settingsView = false; radioMenuView = false; ytmView = false;
+  nowPlayingView = false; showLyrics = false; notificationDetail = false;
+}
+
+void showHome() {
+  watchfaceView = false; homeView = true; quickShadeView = false; notificationsView = false;
+  settingsView = false; radioMenuView = false; ytmView = false;
+  nowPlayingView = false; showLyrics = false; notificationDetail = false;
+}
+
+void setCaffeineUi(bool enabled) {
+  if (enabled && batteryWeak()) {
+    caffeine = false;
+    showUiNotice("Pin yếu: không thể giữ màn hình", 2800);
+  } else {
+    caffeine = enabled;
+    if (caffeine) lastScreenInput = millis();
+    showUiNotice(caffeine ? "Giữ màn hình: BẬT" : "Giữ màn hình: TẮT", 1600);
+  }
+  dirty = true;
+}
+
 void handleKey(Key k) {
-  lastInput = millis();
+  uint32_t now = millis();
+  // A first physical key while asleep only wakes the display and is swallowed.
+  if (displayAsleep) {
+    wakeDisplay(true);
+    dirty = true;
+    return;
+  }
+  // Find ESP32 overlay is top priority: any key stops the alarm.
+  if (findAlarmActive) {
+    stopFindAlarm();
+    showUiNotice("Đã tắt tìm ESP32", 1600);
+    dirty = true; return;
+  }
+  // Incoming call overlay: LEFT = Negative (decline), RIGHT = Positive (accept).
+  if (activeCallOverlay()) {
+    uint32_t callUid = IosCompanion::incomingCallUid();
+    if (k == LEFT) {
+      bool ok = IosCompanion::answerCall(false);
+      callOverlayDismissedUid = callUid;
+      showUiNotice(ok ? "Đã từ chối cuộc gọi" : "Không gửi được lệnh từ chối", 1800);
+    } else if (k == RIGHT) {
+      bool ok = IosCompanion::answerCall(true);
+      callOverlayDismissedUid = callUid;
+      showUiNotice(ok ? "Đã trả lời cuộc gọi" : "Không gửi được lệnh nghe", 1800);
+    } else {
+      callOverlayDismissedUid = callUid;
+    }
+    lastScreenInput = now; lastLyricInput = now;
+    dirty = true; return;
+  }
+  // Notification popup is an overlay: any key dismisses it and returns to the
+  // underlying screen (Lyrics are preserved because their view state is untouched).
+  if (notifPopupActive) {
+    closeNotificationPopup();
+    return;
+  }
+  lastScreenInput = now;
+  lastLyricInput = now;
+
   if (wifiUi == WIFI_UI_MENU) {
     if (k == UP) wifiMenuSelected = (wifiMenuSelected + 4) % 5;
     else if (k == DOWN) wifiMenuSelected = (wifiMenuSelected + 1) % 5;
@@ -6091,8 +7169,6 @@ void handleKey(Key k) {
         else if (k == RIGHT && keyCol + 1 < rowLen) ++keyCol;
       }
     } else if (k == SELECT) keyboardKey();
-    // When entering or leaving the command row, always land on DEL (token 0)
-    // so a DOWN from row 5 can never accidentally activate GO/restart.
     if ((keyRow == 6) != (previousRow == 6)) keyCol = 0;
     if (keyRow == 6) {
       uint8_t token = 0;
@@ -6107,7 +7183,7 @@ void handleKey(Key k) {
     if (ytmScreen == YTM_SCREEN_LOADING) {
       if (k == LEFT) {
         ytmCancelRequest();
-        ytmView = false; homeView = true; ytmScreen = YTM_SCREEN_RESULTS;
+        ytmView = false; homeView = true; watchfaceView = false; ytmScreen = YTM_SCREEN_RESULTS;
         dirty = true;
       } else if (k == MENU) {
         ytmCancelRequest();
@@ -6145,7 +7221,7 @@ void handleKey(Key k) {
       }
       dirty = true; return;
     }
-    if (k == LEFT) { ytmView = false; homeView = true; dirty = true; return; }
+    if (k == LEFT) { ytmView = false; homeView = true; watchfaceView = false; dirty = true; return; }
     if (k == MENU) { ytmOpenServerKeyboard(); return; }
     if (k == RIGHT) { ytmOpenKeyboard(); return; }
     if (k == UP && ytmTrackCount) {
@@ -6185,22 +7261,84 @@ void handleKey(Key k) {
     }
     return;
   }
+  if (watchfaceView) {
+    if (k == SELECT) {
+      homeSelected = 0;
+      showHome();
+    } else if (k == UP || k == MENU) {
+      quickShadeView = true; watchfaceView = false; quickShadeSelected = 0;
+    } else if (k == DOWN) {
+      notificationsView = true; watchfaceView = false; notificationsSelected = 0; notificationDetail = false;
+      IosCompanion::markAllRead();
+    } else if (k == RIGHT) {
+      if (isPlaying) {
+        watchfaceView = false; nowPlayingView = true;
+        resetLyricAnimation();
+        lastLyricInput = now;
+      } else {
+        showUiNotice("Chưa phát nhạc", 1600);
+      }
+    }
+    dirty = true; return;
+  }
+  if (quickShadeView) {
+    if (k == UP) quickShadeSelected = (quickShadeSelected + 4) % 5;
+    else if (k == DOWN) quickShadeSelected = (quickShadeSelected + 1) % 5;
+    else if (k == LEFT || k == MENU) { quickShadeView = false; watchfaceView = true; dirty = true; return; }
+    else if (k == SELECT) {
+      if (quickShadeSelected == 0) {
+        uint8_t next = screenBrightness >= 100 ? 20 : (uint8_t)(((screenBrightness / 20) + 1) * 20);
+        if (next < 20) next = 20;
+        if (next > 100) next = 100;
+        setScreenBrightness(next);
+        prefs.begin("cbi-player", false); prefs.putUChar("brightness", screenBrightness); prefs.end();
+        showUiNotice(String("Độ sáng: ") + screenBrightness + "%", 1200);
+      } else if (quickShadeSelected == 1) {
+        if (audio.getVolume()) { rememberedVolume = audio.getVolume(); setVolumeLevel(0, true); showUiNotice("Đã tắt tiếng", 1200); }
+        else { setVolumeLevel(rememberedVolume ? rememberedVolume : 8, true); showUiNotice("Đã bật tiếng", 1200); }
+      } else if (quickShadeSelected == 2) {
+        setCaffeineUi(!caffeine);
+      } else if (quickShadeSelected == 3) {
+        bool next = !bleEnabled;
+        bool ok = setBleEnabled(next);
+        showUiNotice(next ? (ok ? "BLE Companion: BẬT" : "Không bật được BLE") : "BLE Companion: TẮT", 1800);
+      } else if (quickShadeSelected == 4) {
+        String err; int code = 0;
+        if (!triggerFindIphone(&err, &code)) showUiNotice(err, 2600);
+      }
+    }
+    dirty = true; return;
+  }
+  if (notificationsView) {
+    uint8_t count = IosCompanion::notificationCount();
+    if (k == UP && count) notificationsSelected = (notificationsSelected + count - 1) % count;
+    else if (k == DOWN && count) notificationsSelected = (notificationsSelected + 1) % count;
+    else if (k == SELECT) { if (count) notificationDetail = !notificationDetail; }
+    else if (k == LEFT || k == MENU) {
+      notificationsView = false; notificationDetail = false; showWatchface();
+    }
+    dirty = true; return;
+  }
   if (homeView) {
-    if (k == UP) homeSelected = (homeSelected + 3) % 4;
-    else if (k == DOWN) homeSelected = (homeSelected + 1) % 4;
+    if (k == UP) homeSelected = (homeSelected + 4) % 5;
+    else if (k == DOWN) homeSelected = (homeSelected + 1) % 5;
+    else if (k == LEFT || k == MENU) { showWatchface(); }
     else if (k == SELECT) {
       homeView = false;
       if (homeSelected == 0) {
-        settingsView = false; radioMenuView = false;
-        nowPlayingView = false;
-        showLyrics = false;
+        watchfaceView = false; quickShadeView = false; notificationsView = false;
+        settingsView = false; radioMenuView = false; ytmView = false;
+        nowPlayingView = false; showLyrics = false;
         if (isPlaying && !radioMode && currentTrackIndex < trackCount) selected = currentTrackIndex;
       } else if (homeSelected == 1) {
-        settingsView = false; nowPlayingView = false; radioMenuView = true; radioSelected = 0;
+        watchfaceView = false; settingsView = false; nowPlayingView = false; radioMenuView = true; radioSelected = 0;
       } else if (homeSelected == 2) {
         ytmOpenView();
+      } else if (homeSelected == 3) {
+        watchfaceView = false; notificationsView = true; notificationsSelected = 0; notificationDetail = false;
+        IosCompanion::markAllRead();
       } else {
-        settingsPage = 0; settingsSelected = 0; settingsView = true; radioMenuView = false; nowPlayingView = false;
+        watchfaceView = false; settingsPage = SETTINGS_HOME; settingsSelected = 0; settingsView = true; radioMenuView = false; nowPlayingView = false;
       }
     }
     dirty = true; return;
@@ -6218,23 +7356,74 @@ void handleKey(Key k) {
     dirty = true; return;
   }
   if (settingsView) {
-    if (!settingsPage) {
-      if (k == UP) settingsSelected = (settingsSelected + 4) % 5;
-      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 5;
-      else if (k == LEFT || k == MENU) { settingsView = false; homeView = true; }
+    if (settingsPage == SETTINGS_HOME) {
+      if (k == UP) settingsSelected = (settingsSelected + 5) % 6;
+      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 6;
+      else if (k == LEFT || k == MENU) { showHome(); }
       else if (k == SELECT) {
         if (settingsSelected == 0) { wifiMenuSelected = 0; wifiUi = WIFI_UI_MENU; }
-        else {
-          settingsPage = settingsSelected == 1 ? 1 : settingsSelected == 2 ? 3 : settingsSelected == 3 ? 4 : 5;
-          settingsSelected = 0;
+        else if (settingsSelected == 1) { settingsPage = SETTINGS_BLE; settingsSelected = 0; }
+        else if (settingsSelected == 2) { settingsPage = SETTINGS_FIND; settingsSelected = 0; }
+        else if (settingsSelected == 3) { settingsPage = SETTINGS_DISPLAY; settingsSelected = 0; }
+        else if (settingsSelected == 4) { settingsPage = SETTINGS_STORAGE; settingsSelected = 0; }
+        else { settingsPage = SETTINGS_ABOUT; settingsSelected = 0; }
+      }
+      dirty = true; return;
+    }
+    if (settingsPage == SETTINGS_BLE) {
+      if (k == UP) settingsSelected = (settingsSelected + 3) % 4;
+      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 4;
+      else if (k == LEFT || k == MENU) { settingsPage = SETTINGS_HOME; settingsSelected = 1; }
+      else if (k == SELECT) {
+        if (settingsSelected == 0) {
+          bool ok = IosCompanion::resetPairing();
+          callOverlayDismissedUid = 0; closeNotificationPopup();
+          showUiNotice(ok ? "Đã xóa ghép nối BLE" : "Xóa ghép nối thất bại", 2200);
+        } else if (settingsSelected == 1) {
+          ancsEnabled = !ancsEnabled;
+          if (!ancsEnabled) { closeNotificationPopup(); IosCompanion::dismissCall(); }
+          IosCompanion::setAncsEnabled(ancsEnabled);
+          prefs.begin("cbi-player", false); prefs.putBool("ancsEn", ancsEnabled); prefs.end();
+          showUiNotice(ancsEnabled ? "ANCS: BẬT" : "ANCS: TẮT", 1600);
+        } else if (settingsSelected == 2) {
+          amsEnabled = !amsEnabled;
+          IosCompanion::setAmsEnabled(amsEnabled);
+          prefs.begin("cbi-player", false); prefs.putBool("amsEn", amsEnabled); prefs.end();
+          showUiNotice(amsEnabled ? "AMS: BẬT" : "AMS: TẮT", 1600);
+        } else {
+          bleBoost = !bleBoost;
+          IosCompanion::setMediaBoost(bleBoost);
+          prefs.begin("cbi-player", false); prefs.putBool("bleBoost", bleBoost); prefs.end();
+          showUiNotice(bleBoost ? "BLE media boost: BẬT" : "BLE media boost: TẮT", 1600);
         }
       }
       dirty = true; return;
     }
-    if (settingsPage == 1) {
-      if (k == UP) settingsSelected = (settingsSelected + 3) % 4;
-      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 4;
-      else if (k == LEFT || k == MENU) { settingsPage = 0; settingsSelected = 1; }
+    if (settingsPage == SETTINGS_FIND) {
+      if (k == UP) settingsSelected = (settingsSelected + 2) % 3;
+      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 3;
+      else if (k == LEFT || k == MENU) { settingsPage = SETTINGS_HOME; settingsSelected = 2; }
+      else if (k == SELECT) {
+        if (settingsSelected == 0) {
+          findMode = (uint8_t)((findMode + 1) % 3);
+          prefs.begin("cbi-player", false); prefs.putUChar("findMode", findMode); prefs.end();
+          showUiNotice(String("Tìm iPhone: ") + findModeLabel(findMode), 1800);
+        } else if (settingsSelected == 1) {
+          barkEnabled = !barkEnabled;
+          prefs.begin("cbi-player", false); prefs.putBool("barkEn", barkEnabled); prefs.end();
+          showUiNotice(barkEnabled ? (barkConfigured() ? "Bark Critical: BẬT" : "Bark: chưa cấu hình trên Web") : "Bark Critical: TẮT", 2200);
+        } else {
+          findBeep = !findBeep;
+          prefs.begin("cbi-player", false); prefs.putBool("findBeep", findBeep); prefs.end();
+          showUiNotice(findBeep ? "Chuông tìm máy: BẬT" : "Chuông tìm máy: TẮT", 1600);
+        }
+      }
+      dirty = true; return;
+    }
+    if (settingsPage == SETTINGS_DISPLAY) {
+      if (k == UP) settingsSelected = (settingsSelected + 4) % 5;
+      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % 5;
+      else if (k == LEFT || k == MENU) { settingsPage = SETTINGS_HOME; settingsSelected = 3; }
       else if (k == SELECT) {
         if (settingsSelected == 0) {
           themeMode = (themeMode + 1) % 3;
@@ -6243,96 +7432,91 @@ void handleKey(Key k) {
           showAlbumArt = !showAlbumArt;
           prefs.begin("cbi-player", false); prefs.putBool("cover", showAlbumArt); prefs.end();
         } else if (settingsSelected == 2) {
-          uint8_t next = screenBrightness >= 100 ? 20 : ((screenBrightness / 20) + 1) * 20;
-          if (next < 20) next = 20;
-          if (next > 100) next = 100;
-          setScreenBrightness(next);
-          prefs.begin("cbi-player", false); prefs.putUChar("brightness", screenBrightness); prefs.end();
-        } else if (settingsSelected == 3) { settingsPage = 2; settingsSelected = 0; }
+          screenTimeout = nextScreenTimeout(screenTimeout);
+          prefs.begin("cbi-player", false); prefs.putUShort("scrTimeout", screenTimeout); prefs.end();
+          lastScreenInput = now;
+          showUiNotice(String("Hẹn giờ tắt màn: ") + (screenTimeout == 0 ? String("TẮT") : String(screenTimeout) + "s"), 1800);
+        } else if (settingsSelected == 3) {
+          lyricAwake = !lyricAwake;
+          prefs.begin("cbi-player", false); prefs.putBool("lyricAwake", lyricAwake); prefs.end();
+          if (lyricAwake && batteryWeak()) showUiNotice("Pin yếu: sẽ bỏ qua Lyric thức", 2400);
+          else showUiNotice(lyricAwake ? "Lyric thức: BẬT" : "Lyric thức: TẮT", 1600);
+        } else {
+          settingsPage = SETTINGS_LYRICS; settingsSelected = 0;
+        }
       }
       dirty = true; return;
     }
-    if (settingsPage == 3) {
-      if (k == UP) setVolumeLevel(audio.getVolume() + 1, true);
-      else if (k == DOWN) setVolumeLevel(audio.getVolume() > 0 ? audio.getVolume() - 1 : 0, true);
-      else if (k == SELECT) {
-        if (audio.getVolume()) { rememberedVolume = audio.getVolume(); setVolumeLevel(0, true); }
-        else setVolumeLevel(rememberedVolume ? rememberedVolume : 8, true);
-      } else if (k == LEFT || k == MENU) { settingsPage = 0; settingsSelected = 2; }
-      dirty = true; return;
-    }
-    if (settingsPage == 4) {
+    if (settingsPage == SETTINGS_STORAGE) {
       if (k == SELECT) {
         if (downloadBusy) showUiNotice("Download in progress");
         else if (!sdReady) showUiNotice("SD card missing");
         else {
           if (isPlaying && !radioMode) stopTrack();
-          pendingLibraryRescan = true; dirty = true; showUiNotice("Reloading library");
+          pendingLibraryRescan = true; dirty = true; showUiNotice("Đang tải lại thư viện");
         }
-      } else if (k == LEFT || k == MENU) { settingsPage = 0; settingsSelected = 3; }
+      } else if (k == LEFT || k == MENU) { settingsPage = SETTINGS_HOME; settingsSelected = 4; }
       dirty = true; return;
     }
-    if (settingsPage == 5) {
-      if (k == LEFT || k == MENU || k == SELECT) { settingsPage = 0; settingsSelected = 4; }
+    if (settingsPage == SETTINGS_ABOUT) {
+      if (k == LEFT || k == MENU || k == SELECT) { settingsPage = SETTINGS_HOME; settingsSelected = 5; }
       dirty = true; return;
     }
-    constexpr uint8_t lyricSettingCount = 16;
-    auto adjustLyricSetting = [&](uint8_t idx, int dir) {
-      prefs.begin("cbi-player", false);
-      switch (idx) {
-        case 0: lyricsEnabled = !lyricsEnabled; if (!lyricsEnabled) showLyrics = false; prefs.putBool("lyrics", lyricsEnabled); break;
-        case 1: lyricFont = (uint8_t)((lyricFont + dir + 3) % 3); prefs.putUChar("lyrfont", lyricFont); break;
-        case 2: lyricScale = (uint8_t)((lyricScale - 1 + dir + 3) % 3 + 1); prefs.putUChar("scale", lyricScale); break;
-        case 3: lyricAlign = lyricAlign ? 0 : 1; prefs.putUChar("lyralign", lyricAlign); break;
-        case 4: lyricColor = (uint8_t)((lyricColor + dir + 8) % 8); prefs.putUChar("lyrcolor", lyricColor); break;
-        case 5: lyricColorMode = (uint8_t)((lyricColorMode + dir + 3) % 3); prefs.putUChar("lyrcolormode", lyricColorMode); break;
-        case 6: lyricColor2 = (uint8_t)((lyricColor2 + dir + 9) % 9); prefs.putUChar("lyrcolor2", lyricColor2); break;
-        case 7: lyricAppear = (uint8_t)((lyricAppear + dir + 5) % 5); prefs.putUChar("lyrappear", lyricAppear); break;
-        case 8: lyricDisappear = (uint8_t)((lyricDisappear + dir + 4) % 4); prefs.putUChar("lyrdisappear", lyricDisappear); break;
-        case 9: lyricMotion = (uint8_t)((lyricMotion + dir + 5) % 5); prefs.putUChar("lyrmotion", lyricMotion); break;
-        case 10: {
-          int next = (int)lyricSpacing + (dir >= 0 ? 5 : -5);
-          if (next > 140) next = 80; else if (next < 80) next = 140;
-          lyricSpacing = (uint8_t)next; prefs.putUChar("lyrspacing", lyricSpacing); break;
+    if (settingsPage == SETTINGS_LYRICS) {
+      constexpr uint8_t lyricSettingCount = 16;
+      auto adjustLyricSetting = [&](uint8_t idx, int dir) {
+        prefs.begin("cbi-player", false);
+        switch (idx) {
+          case 0: lyricsEnabled = !lyricsEnabled; if (!lyricsEnabled) showLyrics = false; prefs.putBool("lyrics", lyricsEnabled); break;
+          case 1: lyricFont = (uint8_t)((lyricFont + dir + 3) % 3); prefs.putUChar("lyrfont", lyricFont); break;
+          case 2: lyricScale = (uint8_t)((lyricScale - 1 + dir + 3) % 3 + 1); prefs.putUChar("scale", lyricScale); break;
+          case 3: lyricAlign = lyricAlign ? 0 : 1; prefs.putUChar("lyralign", lyricAlign); break;
+          case 4: lyricColor = (uint8_t)((lyricColor + dir + 8) % 8); prefs.putUChar("lyrcolor", lyricColor); break;
+          case 5: lyricColorMode = (uint8_t)((lyricColorMode + dir + 3) % 3); prefs.putUChar("lyrcolormode", lyricColorMode); break;
+          case 6: lyricColor2 = (uint8_t)((lyricColor2 + dir + 9) % 9); prefs.putUChar("lyrcolor2", lyricColor2); break;
+          case 7: lyricAppear = (uint8_t)((lyricAppear + dir + 5) % 5); prefs.putUChar("lyrappear", lyricAppear); break;
+          case 8: lyricDisappear = (uint8_t)((lyricDisappear + dir + 4) % 4); prefs.putUChar("lyrdisappear", lyricDisappear); break;
+          case 9: lyricMotion = (uint8_t)((lyricMotion + dir + 5) % 5); prefs.putUChar("lyrmotion", lyricMotion); break;
+          case 10: {
+            int next = (int)lyricSpacing + (dir >= 0 ? 5 : -5);
+            if (next > 140) next = 80; else if (next < 80) next = 140;
+            lyricSpacing = (uint8_t)next; prefs.putUChar("lyrspacing", lyricSpacing); break;
+          }
+          case 11: lyricLayout = lyricLayout ? 0 : 1; prefs.putUChar("lyrlayout", lyricLayout); break;
+          case 12: {
+            int next = (int)lyricMaxChars + (dir >= 0 ? 10 : -10);
+            if (next > 100) next = 20; else if (next < 20) next = 100;
+            lyricMaxChars = (uint8_t)next; prefs.putUChar("lyrmaxchars", lyricMaxChars); break;
+          }
+          case 13: lyricUppercase = !lyricUppercase; prefs.putBool("lyrupper", lyricUppercase); break;
+          case 14: lyricScroll = !lyricScroll; prefs.putBool("lyrscroll", lyricScroll); break;
+          default: {
+            int32_t next = constrain(lyricOffsetMs + (dir >= 0 ? 50 : -50), -60000L, 60000L);
+            lyricOffsetMs = next; prefs.putInt("offset", lyricOffsetMs); break;
+          }
         }
-        case 11: lyricLayout = lyricLayout ? 0 : 1; prefs.putUChar("lyrlayout", lyricLayout); break;
-        case 12: {
-          int next = (int)lyricMaxChars + (dir >= 0 ? 10 : -10);
-          if (next > 100) next = 20; else if (next < 20) next = 100;
-          lyricMaxChars = (uint8_t)next; prefs.putUChar("lyrmaxchars", lyricMaxChars); break;
-        }
-        case 13: lyricUppercase = !lyricUppercase; prefs.putBool("lyrupper", lyricUppercase); break;
-        case 14: lyricScroll = !lyricScroll; prefs.putBool("lyrscroll", lyricScroll); break;
-        default: {
-          int32_t next = constrain(lyricOffsetMs + (dir >= 0 ? 50 : -50), -60000L, 60000L);
-          lyricOffsetMs = next; prefs.putInt("offset", lyricOffsetMs); break;
-        }
-      }
-      prefs.end();
-      lyricShownIndex = lyricPrevIndex = 0xFFFF;
-      dirty = true;
-    };
-    if (k == UP) settingsSelected = (settingsSelected + lyricSettingCount - 1) % lyricSettingCount;
-    else if (k == DOWN) settingsSelected = (settingsSelected + 1) % lyricSettingCount;
-    else if (k == MENU) { settingsPage = 1; settingsSelected = 3; }
-    else if (k == LEFT) adjustLyricSetting(settingsSelected, -1);
-    else if (k == RIGHT || k == SELECT) adjustLyricSetting(settingsSelected, 1);
+        prefs.end();
+        lyricShownIndex = lyricPrevIndex = 0xFFFF;
+        dirty = true;
+      };
+      if (k == UP) settingsSelected = (settingsSelected + lyricSettingCount - 1) % lyricSettingCount;
+      else if (k == DOWN) settingsSelected = (settingsSelected + 1) % lyricSettingCount;
+      else if (k == MENU) { settingsPage = SETTINGS_DISPLAY; settingsSelected = 4; }
+      else if (k == LEFT) adjustLyricSetting(settingsSelected, -1);
+      else if (k == RIGHT || k == SELECT) adjustLyricSetting(settingsSelected, 1);
+      dirty = true; return;
+    }
     dirty = true; return;
   }
   if (k == MENU) {
-    bool wasNowPlaying = nowPlayingView;
-    if (wasNowPlaying && radioMode) {
-      stopTrack(); settingsView = false; radioMenuView = false; homeView = true; dirty = true; return;
+    if (nowPlayingView) {
+      if (radioMode) { stopTrack(); showWatchface(); dirty = true; return; }
+      showWatchface(); dirty = true; return;
     }
-    if (wasNowPlaying) {
-      // Local playback keeps running while returning to Home.
-      nowPlayingView = false; showLyrics = false;
-      settingsView = false; radioMenuView = false; homeView = true; dirty = true; return;
-    }
-    if (!homeView && !settingsView && !radioMenuView) {
+    if (!homeView && !settingsView && !radioMenuView && !watchfaceView && !quickShadeView && !notificationsView && !ytmView) {
       // Library: stop active playback and stay, or return Home with a notice.
-      if (isPlaying) { stopTrack(); showUiNotice("Playback stopped"); }
-      else { homeView = true; showUiNotice("Home"); }
+      if (isPlaying) { stopTrack(); showUiNotice("Đã dừng phát"); }
+      else { showHome(); showUiNotice("Home"); }
       dirty = true; return;
     }
     dirty = true; return;
@@ -6341,20 +7525,21 @@ void handleKey(Key k) {
     if (k == UP) setVolumeLevel(audio.getVolume() + 1, true);
     else if (k == DOWN) setVolumeLevel(audio.getVolume() > 0 ? audio.getVolume() - 1 : 0, true);
     else if (k == SELECT) togglePause();
-    else if (k == LEFT && !radioMode && trackCount) playTrack((currentTrackIndex + trackCount - 1) % trackCount);
-    else if (k == RIGHT && !radioMode && trackCount) playTrack((currentTrackIndex + 1) % trackCount);
+    else if (k == LEFT && !radioMode && trackCount) { uint8_t idx = 0; if (prevTrackIndexSafe(idx)) playTrack(idx); }
+    else if (k == RIGHT && !radioMode && trackCount) { uint8_t idx = 0; if (nextTrackIndexSafe(idx)) playTrack(idx); }
     dirty = true; return;
   }
-  // Library: LEFT always returns Home; long SELECT is handled above.
-  if (k == LEFT) { homeView = true; dirty = true; return; }
+  // Library: LEFT returns Home.
+  if (k == LEFT) { showHome(); dirty = true; return; }
   if (!trackCount) return;
   switch (k) {
     case UP: selected = (selected + trackCount - 1) % trackCount; dirty = true; break;
     case DOWN: selected = (selected + 1) % trackCount; dirty = true; break;
     case RIGHT: selected = (selected + 1) % trackCount; dirty = true; break;
     case SELECT:
-      if (isPlaying && !radioMode && selected == currentTrackIndex) { nowPlayingView = true; showLyrics = false; }
-      else playTrack(selected);
+      if (isPlaying && !radioMode && selected == currentTrackIndex) {
+        nowPlayingView = true; showLyrics = false; resetLyricAnimation(); lastLyricInput = now; dirty = true;
+      } else playTrack(selected);
       dirty = true; break;
     case MENU: break;
   }
@@ -6444,15 +7629,33 @@ void setup() {
   if (keyEventQueue && xTaskCreatePinnedToCore(inputTask, "button-input", 3072, nullptr, 2, &inputTaskHandle, uiCoreId) != pdPASS) {
     vQueueDelete(keyEventQueue); keyEventQueue = nullptr;
   }
-  lastInput = millis(); dirty = true;
+  lastScreenInput = lastLyricInput = millis();
+  displayAsleep = false;
+  applyCompanionSettings();
+  if (bleEnabled) {
+    if (!IosCompanion::start(true)) {
+      bleEnabled = false;
+      showUiNotice("Không khởi động được BLE", 3000);
+    }
+  }
+  IosCompanion::setBatteryLevel(batteryPercent);
+  watchfaceView = true; homeView = false; quickShadeView = false; notificationsView = false;
+  settingsView = false; radioMenuView = false; ytmView = false; nowPlayingView = false; showLyrics = false;
+  dirty = true;
 }
 
 void loop() {
   const uint32_t nowMs = millis();
-  if (nowMs - lastBatterySample >= 30000) { lastBatterySample = nowMs; sampleBattery(); }
+  if (nowMs - lastBatterySample >= 30000) {
+    lastBatterySample = nowMs;
+    sampleBattery();
+    IosCompanion::setBatteryLevel(batteryPercent);
+    dirty = true;
+  }
   if (nowMs - lastHeadphoneSample >= 1000) { lastHeadphoneSample = nowMs; sampleHeadphoneDetect(); }
   audio.loop();
   server.handleClient();
+  IosCompanion::loop();
   processPendingPlayback();
   pollWifiScan();
   processStreamMetadata();
@@ -6461,6 +7664,17 @@ void loop() {
   processLyricResults();
   processYtmResults();
   processYtmCoverResults();
+  updateFindAlarm(nowMs);
+  updateBarkJob();
+  static bool prevBarkBusy = false, prevBarkOk = false;
+  if (prevBarkBusy && !barkBusy) {
+    if (!displayAsleep) showUiNotice(barkLastOk ? "Bark Critical Alert đã gửi" : "Gửi Bark thất bại", 2200);
+    dirty = true;
+  } else if (prevBarkBusy != barkBusy || prevBarkOk != barkLastOk) {
+    dirty = true;
+  }
+  prevBarkBusy = barkBusy; prevBarkOk = barkLastOk;
+  enforceBatteryPolicy();
   if (ytmView && ytmScreen == YTM_SCREEN_LOADING && nowMs - ytmLastAnim >= 250) {
     ytmLastAnim = nowMs;
     dirty = true;
@@ -6525,18 +7739,62 @@ void loop() {
   } else if (WiFi.status() == WL_CONNECTED) {
     wifiDownSince = 0;
   }
+  // ANCS notification popups wake the display when enabled. Popups are
+  // overlays; the underlying screen (including Lyrics) stays intact.
+  uint32_t popSerial = IosCompanion::popupSerial();
+  if (popSerial != notifPopupSeenSerial) {
+    notifPopupSeenSerial = popSerial;
+    uint32_t popupUid = 0; uint8_t popupCategory = 0;
+    if (IosCompanion::takePopupUid(popupUid, popupCategory) && ancsEnabled) {
+      if (displayAsleep) wakeDisplay(false);
+      lastScreenInput = nowMs;
+      lastLyricInput = nowMs;
+      if (popupCategory == 1) {
+        notifPopupActive = false; notifPopupUid = 0;
+      } else {
+        notifPopupActive = true; notifPopupUid = popupUid; notifPopupCategory = popupCategory; notifPopupShownAt = nowMs;
+      }
+      dirty = true;
+    }
+  }
+  if (notifPopupActive) {
+    IosCompanion::Notification popupNote;
+    if (!ancsEnabled || !IosCompanion::getNotificationByUid(notifPopupUid, popupNote) ||
+        (uint32_t)(nowMs - notifPopupShownAt) >= 6000UL) {
+      closeNotificationPopup();
+    }
+  }
+  if (!IosCompanion::hasIncomingCall()) callOverlayDismissedUid = 0;
+  static uint32_t seenNotifVersion = 0;
+  uint32_t notifVersion = IosCompanion::eventVersion();
+  if (notifVersion != seenNotifVersion) {
+    seenNotifVersion = notifVersion;
+    dirty = true;
+    if (notificationsView) {
+      uint8_t nCount = IosCompanion::notificationCount();
+      if (!nCount) { notificationsSelected = 0; notificationDetail = false; }
+      else if (notificationsSelected >= nCount) notificationsSelected = nCount - 1;
+    }
+  }
+  static int8_t lastBleState = -1;
+  int8_t bleState = !bleEnabled ? 0 : (!IosCompanion::isInitialized() ? 1 : (IosCompanion::isLinkReady() ? 3 : (IosCompanion::isConnected() ? 2 : 1)));
+  if (bleState != lastBleState) { lastBleState = bleState; dirty = true; }
+
   bool ended;
   portENTER_CRITICAL(&metadataMux);
   ended = audioEnded; audioEnded = false;
   portEXIT_CRITICAL(&metadataMux);
   if (ended) {
-    if (ytMusicMode && radioMode && ytmPlayingFromList) {
+    if (findAlarmActive && findBeepStarted) {
+      // Short Find ESP32 beep finished; updateFindAlarm() repeats it.
+    } else if (ytMusicMode && radioMode && ytmPlayingFromList) {
       ytmHandleTrackEnded();
     } else if (!radioMode && trackCount > 1) {
       // playTrack() saves keepLyrics and calls stopTrack() itself; calling
       // stopTrack() here first would clear showLyrics/nowPlayingView and drop
       // the lyric screen on every automatic track change.
-      playTrack((currentTrackIndex + 1) % trackCount);
+      uint8_t nextIdx = 0;
+      if (nextTrackIndexSafe(nextIdx)) playTrack(nextIdx);
     } else { stopTrack(); dirty = true; }
   }
   Key inputEvent;
@@ -6546,30 +7804,37 @@ void loop() {
     for (uint8_t i = 0; i < 4; ++i) if (pressed(buttons[i])) handleKey(static_cast<Key>(i));
     if (readSelectEvent(inputEvent)) handleKey(inputEvent);
   }
-  // Timed lyrics auto-open after 15 s idle in Now Playing, then stay visible
-  // while volume/track/pause controls are used.
-  bool canShowLyrics = nowPlayingView && wifiUi == WIFI_UI_OFF && !homeView && !settingsView &&
-                       !radioMenuView && !ytmView && lyricsEnabled && isPlaying;
-  if (!canShowLyrics) {
-    if (showLyrics) { showLyrics = false; dirty = true; }
-  } else if (!showLyrics && millis() - lastInput >= 15000) {
-    showLyrics = true; dirty = true;
+  // Timed lyrics auto-open after 15 s idle in Now Playing using its own timer,
+  // and only while the display is awake and no overlay is covering the screen.
+  if (!lyricsEnabled || !nowPlayingView) showLyrics = false;
+  bool overlayBlocking = notifPopupActive || activeCallOverlay() || findAlarmActive;
+  bool canAutoOpenLyrics = nowPlayingView && !showLyrics && lyricsEnabled && isPlaying && !paused &&
+                           !watchfaceView && !homeView && !quickShadeView && !notificationsView &&
+                           !settingsView && !radioMenuView && !ytmView && wifiUi == WIFI_UI_OFF &&
+                           !displayAsleep && !overlayBlocking;
+  if (canAutoOpenLyrics && (uint32_t)(nowMs - lastLyricInput) >= 15000UL) {
+    showLyrics = true;
+    resetLyricAnimation();
+    lastFrame = 0;
+    dirty = true;
   }
   // Lower button polling load while media is active; keep settings/navigation
   // responsive when idle. The I2S DMA continues independently of this cadence.
   inputPollIntervalMs = (isPlaying || showLyrics) ? 8 : 5;
-  if (showLyrics && lyricCount) {
-    int64_t elapsedMs = (int64_t)(millis() - trackStartedAt) - (int64_t)totalPausedMs
-                      - (paused ? (int64_t)(millis() - pausedAt) : 0) + lyricOffsetMs;
-    if (elapsedMs < 0) elapsedMs = 0;
-    uint32_t elapsed = (uint32_t)elapsedMs;
-    uint16_t newIndex = lyricIndex;
-    if (elapsed < lyrics[0].ms) newIndex = 0;
-    else {
-      while (newIndex > 0 && lyrics[newIndex].ms > elapsed) --newIndex;
-      while (newIndex + 1 < lyricCount && lyrics[newIndex + 1].ms <= elapsed) ++newIndex;
+  // Screen timeout. Weak battery disables caffeine (handled above) and ignores
+  // lyricAwake, so only find/call/notification overlays hold the display then.
+  if (!displayAsleep && screenTimeout > 0 && !findAlarmActive && !notifPopupActive && !activeCallOverlay()) {
+    bool policyPause = !batteryWeak() &&
+      (caffeine || (lyricAwake && showLyrics && isPlaying && !paused && lyricCount > 0));
+    if (!policyPause && (uint32_t)(nowMs - lastScreenInput) >= (uint32_t)screenTimeout * 1000UL) {
+      sleepDisplay();
     }
-    if (newIndex != lyricIndex) { lyricIndex = newIndex; dirty = true; }
+  }
+  if (!displayAsleep && showLyrics && lyricCount) {
+    uint16_t oldLyricIndex = lyricIndex;
+    computeLyricIndex(millis());
+    if (lyricIndex != oldLyricIndex) dirty = true;
+    if (lyricIndex >= lyricCount) lyricIndex = 0;
     static uint32_t lastLyricBucket = 0;
     uint32_t lyricBucket = millis() / 300;
     // Only measure with the real font when a 300 ms marquee tick has elapsed.
@@ -6587,19 +7852,25 @@ void loop() {
     if (lyricAnimating && animNow - lastFrame >= 33) dirty = true;
   }
   if (millis() - lastStatusRefresh >= 30000) { lastStatusRefresh = millis(); dirty = true; }
+  bool directRefreshOk = !displayAsleep && nowPlayingView && !showLyrics &&
+                         !findAlarmActive && !notifPopupActive && !activeCallOverlay();
   static uint32_t progressRefresh = 0;
-  if (nowPlayingView && !showLyrics && isPlaying && !paused && !radioMode && millis() - progressRefresh >= 500) {
+  if (directRefreshOk && isPlaying && !paused && !radioMode && millis() - progressRefresh >= 500) {
     drawNowPlayingProgress(); progressRefresh = millis();
     if (uiNotice.length() && (int32_t)(millis() - uiNoticeUntil) < 0) drawUiNoticeOverlay();
   }
   static uint32_t lastTitleBucket = 0;
   uint32_t titleBucket = millis() / 300;
-  if (nowPlayingView && !showLyrics && titleOverflow && titleBucket != lastTitleBucket) {
+  if (directRefreshOk && titleOverflow && titleBucket != lastTitleBucket) {
     lastTitleBucket = titleBucket;
     drawNowPlayingTitle();
     if (uiNotice.length() && (int32_t)(millis() - uiNoticeUntil) < 0) drawUiNoticeOverlay();
   }
   if (uiNotice.length() && (int32_t)(millis() - uiNoticeUntil) >= 0) { uiNotice = ""; dirty = true; }
-  if (dirty && millis() - lastFrame >= 33) { drawScreen(); drawUiNoticeOverlay(); lastFrame = millis(); }
+  if (!displayAsleep && dirty && millis() - lastFrame >= 33) {
+    drawScreen();
+    drawUiNoticeOverlay();
+    lastFrame = millis();
+  }
   delay(1);
 }
