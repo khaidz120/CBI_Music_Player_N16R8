@@ -40,7 +40,6 @@ bool isAmsReady();
 void setAncsEnabled(bool enabled);
 void setAmsEnabled(bool enabled);
 void setMediaBoost(bool enabled);
-void setBatteryLevel(uint8_t percent);
 
 // Find iPhone HID helpers. Only the connected HID link can send keys.
 bool sendFindIphone();                // Volume Up + Play/Pause consumer keys

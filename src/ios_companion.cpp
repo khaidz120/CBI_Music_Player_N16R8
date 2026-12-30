@@ -58,7 +58,6 @@ std::atomic<bool> gMediaBoost{false};
 std::atomic<bool> gAncsReady{false};
 std::atomic<bool> gAmsReady{false};
 std::atomic<bool> gFindPending{false};
-std::atomic<uint8_t> gBatteryLevel{100};
 
 NimBLEServer* gServer = nullptr;
 NimBLEHIDDevice* gHid = nullptr;
@@ -604,7 +603,7 @@ bool initStack() {
   gHid->setManufacturer("khaidz");
   gHid->setPnp(0x02, 0x16C0, 0x0001, 0x0100);
   gHid->setHidInfo(0x00, 0x02);
-  gHid->setBatteryLevel(gBatteryLevel.load());
+  gHid->setBatteryLevel(100);
   gHidInput = gHid->getInputReport(1);
   if (!gHidInput) {
     delete gHid; gHid = nullptr;
@@ -789,10 +788,6 @@ void setAmsEnabled(bool enabled) {
   }
 }
 void setMediaBoost(bool enabled) { gMediaBoost = enabled; }
-void setBatteryLevel(uint8_t percent) {
-  gBatteryLevel = constrain(percent, 0, 100);
-  if (gHid && gInitialized.load()) gHid->setBatteryLevel(gBatteryLevel.load(), true);
-}
 
 bool sendMediaUsage(uint16_t usage) {
   if (!isLinkReady()) return false;

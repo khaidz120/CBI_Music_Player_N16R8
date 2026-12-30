@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.4.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.4.1 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -538,7 +538,7 @@ a{color:#8fc2ff}
         <button type="button" class="primary" onclick="runFindIphone()">Tìm iPhone</button>
         <button type="button" id="findPlayerButton" onclick="findPlayer()">Tìm máy ESP32 (Find)</button>
       </div>
-      <p class="muted small">Bark gửi qua worker mạng (không chặn trình phát) với Critical Alert; key chỉ lưu trong NVS và không bao giờ được trả lại qua /api/state. Tìm máy ESP32 sẽ đánh thức màn hình, nháy đèn 100% và bíp nhẹ nếu phát hiện tai nghe và bật tùy chọn bíp. Pin yếu (≤15%) tự tắt Giữ màn hình và bỏ qua Lyric awake.</p>
+      <p class="muted small">Bark gửi qua worker mạng (không chặn trình phát) với Critical Alert; key chỉ lưu trong NVS và không bao giờ được trả lại qua /api/state. Tìm máy ESP32 sẽ đánh thức màn hình, nháy đèn 100% và bíp nhẹ nếu phát hiện tai nghe và bật tùy chọn bíp.</p>
     </section>
 
     <section class="card" id="ytmCard">
@@ -1104,12 +1104,6 @@ function renderState(s) {
   setChk('bleToggle', s.bleEnabled); setChk('ancsToggle', s.ancsEnabled); setChk('amsToggle', s.amsEnabled);
   setChk('barkEnabledToggle', s.barkEnabled); setChk('bleBoostToggle', s.bleMediaBoost);
   setChk('findBeepToggle', s.findBeep);
-  const caff = $('caffeineToggle');
-  if (caff) {
-    const weak = !!s.weakBattery && !s.caffeine;
-    caff.disabled = weak;
-    caff.title = weak ? 'Pin yếu (≤15%): Giữ màn hình bị tắt để bảo vệ pin.' : '';
-  }
 
   // iPhone companion status (BLE / ANCS / AMS) and Find My status.
   const bleOn = !!s.bleEnabled, bleConn = !!s.bleConnected, bleReady = !!s.bleLinkReady;
@@ -1150,7 +1144,6 @@ function renderState(s) {
     const modeLabel = s.findMode === 1 ? 'Chỉ Bark' : (s.findMode === 2 ? 'Chỉ BLE' : 'Auto');
     const parts = ['Chế độ: ' + modeLabel];
     parts.push(bleReady ? 'BLE sẵn sàng gửi phím tìm iPhone' : (s.bleEnabled ? 'BLE chưa sẵn sàng' : 'BLE đang tắt (sẽ bật tạm 18 giây khi tìm)'));
-    if (s.weakBattery) parts.push('Pin yếu: đã tắt Giữ màn hình, bỏ qua Lyric awake');
     parts.push(s.displayAsleep ? 'Màn hình đang tắt' : 'Màn hình đang bật');
     findInfo.textContent = parts.join(' · ');
   }

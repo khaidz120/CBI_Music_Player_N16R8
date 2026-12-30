@@ -30,7 +30,7 @@ namespace Pins {
 constexpr int tftSck = 12, tftMosi = 11, tftCs = 10, tftDc = 9, tftReset = 8, tftBl = 21;
 constexpr int sdSck = 17, sdMosi = 18, sdCs = 15, sdMiso = 16;
 constexpr int i2sBclk = 4, i2sLrclk = 5, i2sData = 6;
-constexpr int ampCtrl = 47, ampDetect = 48, batterySense = 1;
+constexpr int ampCtrl = 47, ampDetect = 48;
 constexpr int keyUp = 38, keyDown = 39, keyLeft = 40, keyRight = 41, keySelect = 42;
 }
 
@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.4.0";
+constexpr char firmwareVersion[] = "1.4.1";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -166,9 +166,7 @@ bool lyricUppercase = false;
 uint16_t lyricShownIndex = 0xFFFF, lyricPrevIndex = 0xFFFF;
 uint32_t lyricShownAt = 0, lyricPrevAt = 0;
 uint8_t themeMode = 0;
-uint8_t screenBrightness = 80, batteryPercent = 0;
-float batteryVolts = 0.0f;
-uint32_t lastBatterySample = 0;
+uint8_t screenBrightness = 80;
 uint8_t rememberedVolume = 8;
 bool headphoneDetected = false;
 uint32_t lastHeadphoneSample = 0;
@@ -482,10 +480,6 @@ void togglePause() {
   else { totalPausedMs += millis() - pausedAt; audio.pauseResume(); paused = false; }
 }
 
-bool batteryWeak() {
-  return batteryPercent > 0 && batteryPercent <= 15;
-}
-
 // Backlight policy: stored brightness is always >= 5%; PWM is forced to 0
 // only while displayAsleep. Find ESP32 temporarily blinks at full 100%.
 void applyBacklight() {
@@ -544,21 +538,6 @@ void sleepDisplay() {
   displayAsleep = true;
   applyBacklight();
   dirty = false;
-}
-
-// Weak battery forces caffeine off and ignores lyricAwake. Kept here so every
-// UI/API path gets the same policy.
-void enforceBatteryPolicy() {
-  static bool weakNoticeShown = false;
-  if (!batteryWeak()) { weakNoticeShown = false; return; }
-  if (caffeine) {
-    caffeine = false;
-    dirty = true;
-    if (!displayAsleep) { showUiNotice("Pin yếu: tắt Giữ màn hình", 3200); weakNoticeShown = true; }
-  } else if (!weakNoticeShown && !displayAsleep) {
-    showUiNotice("Pin yếu: bỏ qua Lyric thức", 3200);
-    weakNoticeShown = true;
-  }
 }
 
 bool nextTrackIndexSafe(uint8_t &out) {
@@ -696,14 +675,6 @@ void updateFindAlarm(uint32_t now) {
     findBeepNextAt = now + 1900;
     playFindBeepNow();
   }
-}
-
-void sampleBattery() {
-  // Requires a 100k/100k divider from LiPo+ to GPIO1 and common GND.
-  uint32_t pinMv = analogReadMilliVolts(Pins::batterySense);
-  float measured = (pinMv * 2.0f) / 1000.0f;
-  batteryVolts = batteryVolts == 0.0f ? measured : batteryVolts * 0.8f + measured * 0.2f;
-  batteryPercent = constrain((int)((batteryVolts - 3.30f) * 100.0f / 0.90f), 0, 100);
 }
 
 void sampleHeadphoneDetect() {
@@ -1064,7 +1035,7 @@ void drawStatusBar(bool lightBackground = false) {
   const uint16_t fg = lightBackground ? 0x2104 : (fixedBlack ? WHITE : uiText());
   const uint16_t muted = lightBackground ? 0x630C : (fixedBlack ? 0x7BEF : uiMuted());
   time_t now = time(nullptr);
-  gfx->setTextSize(1); gfx->setTextColor(fg); gfx->setCursor(42, 11);
+  gfx->setTextSize(1); gfx->setTextColor(fg); gfx->setCursor(6, 11);
   if (now > 1700000000) {
     struct tm localTimeInfo;
     localtime_r(&now, &localTimeInfo);
@@ -1073,7 +1044,6 @@ void drawStatusBar(bool lightBackground = false) {
   } else gfx->print("--:--");
 
   const uint16_t icon = WiFi.status() == WL_CONNECTED ? (lightBackground ? 0x04A0 : 0x07E0) : muted;
-  gfx->setCursor(2, 11); gfx->print(batteryPercent); gfx->print('%');
   int bars = 0;
   if (WiFi.status() == WL_CONNECTED) {
     int rssi = WiFi.RSSI(); bars = rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -78 ? 2 : 1;
@@ -1339,7 +1309,7 @@ void drawWatchface() {
     gfx->setTextColor(uiMuted());
     gfx->setCursor((screenW - textPixelWidth(dateText)) / 2, 78); gfx->print(dateText);
   }
-  String statusLine = String("Pin ") + batteryPercent + "%  " + (WiFi.isConnected() ? "Wi-Fi" : "Offline");
+  String statusLine = WiFi.isConnected() ? "Wi-Fi" : "Offline";
   gfx->setTextColor(uiText());
   gfx->setCursor((screenW - textPixelWidth(statusLine)) / 2, 98); gfx->print(statusLine);
   String bleLine;
@@ -1403,7 +1373,7 @@ void drawQuickShade() {
   String values[5];
   values[0] = String(screenBrightness) + "%";
   values[1] = audio.getVolume() == 0 ? "BẬT" : "TẮT";
-  values[2] = caffeine ? "BẬT" : (batteryWeak() ? "PIN YẾU" : "TẮT");
+  values[2] = caffeine ? "BẬT" : "TẮT";
   values[3] = bleEnabled ? (IosCompanion::isConnected() ? "BẬT • kết nối" : "BẬT • chờ") : "TẮT";
   values[4] = findMode == 1 ? "BARK" : (findMode == 2 ? "BLE" : (barkEnabled && barkConfigured() ? "AUTO/BARK" : "AUTO/BLE"));
   for (uint8_t i = 0; i < 5; ++i) {
@@ -4839,7 +4809,6 @@ void applyCompanionSettings() {
   IosCompanion::setAncsEnabled(ancsEnabled);
   IosCompanion::setAmsEnabled(amsEnabled);
   IosCompanion::setMediaBoost(bleBoost);
-  IosCompanion::setBatteryLevel(batteryPercent);
 }
 
 bool setBleEnabled(bool enabled, bool persist = true) {
@@ -5050,7 +5019,7 @@ void startWifiPortal() {
     state["lyrFont"] = lyricFont; state["lyrColorMode"] = lyricColorMode; state["lyrColor2"] = lyricColor2;
     state["lyrAppear"] = lyricAppear; state["lyrDisappear"] = lyricDisappear; state["lyrMotion"] = lyricMotion;
     state["lyrSpacing"] = lyricSpacing; state["lyrMaxChars"] = lyricMaxChars; state["lyrUpper"] = lyricUppercase;
-    state["brightness"] = screenBrightness; state["batteryPercent"] = batteryPercent; state["batteryVolts"] = batteryVolts;
+    state["brightness"] = screenBrightness;
     state["trackCount"] = trackCount; state["trackIndex"] = currentTrackIndex; state["libraryVersion"] = libraryVersion; state["coverVersion"] = coverVersion.load();
     state["trackPath"] = currentTrackPath; state["sourceUrl"] = currentSourceUrl;
     state["ytmServer"] = ytmServerUrl;
@@ -5076,7 +5045,6 @@ void startWifiPortal() {
     state["barkLastOk"] = barkLastOk;
     state["barkLastHttp"] = barkLastHttp;
     state["caffeine"] = caffeine;
-    state["weakBattery"] = batteryWeak();
     state["screenTimeout"] = screenTimeout;
     state["lyricAwake"] = lyricAwake;
     state["displayAsleep"] = displayAsleep;
@@ -5379,10 +5347,6 @@ void startWifiPortal() {
     else if (action == "caffeine") {
       bool enabled = false;
       if (!requireBoolArg(enabled)) return;
-      if (enabled && batteryWeak()) {
-        caffeine = false;
-        sendJsonError(409, "weak_battery", "Pin yếu: không thể bật Giữ màn hình."); return;
-      }
       caffeine = enabled;
       if (enabled) {
         if (displayAsleep) wakeDisplay(false);
@@ -5408,7 +5372,6 @@ void startWifiPortal() {
       if (!requireBoolArg(enabled)) return;
       lyricAwake = enabled;
       persistBool("lyricAwake", enabled);
-      if (enabled && batteryWeak() && !displayAsleep) showUiNotice("Pin yếu: sẽ bỏ qua Lyric thức", 2600);
     }
     else if (action == "find_iphone") {
       String err; int code = 0;
@@ -7057,14 +7020,9 @@ void showHome() {
 }
 
 void setCaffeineUi(bool enabled) {
-  if (enabled && batteryWeak()) {
-    caffeine = false;
-    showUiNotice("Pin yếu: không thể giữ màn hình", 2800);
-  } else {
-    caffeine = enabled;
-    if (caffeine) lastScreenInput = millis();
-    showUiNotice(caffeine ? "Giữ màn hình: BẬT" : "Giữ màn hình: TẮT", 1600);
-  }
+  caffeine = enabled;
+  if (caffeine) lastScreenInput = millis();
+  showUiNotice(caffeine ? "Giữ màn hình: BẬT" : "Giữ màn hình: TẮT", 1600);
   dirty = true;
 }
 
@@ -7439,8 +7397,7 @@ void handleKey(Key k) {
         } else if (settingsSelected == 3) {
           lyricAwake = !lyricAwake;
           prefs.begin("cbi-player", false); prefs.putBool("lyricAwake", lyricAwake); prefs.end();
-          if (lyricAwake && batteryWeak()) showUiNotice("Pin yếu: sẽ bỏ qua Lyric thức", 2400);
-          else showUiNotice(lyricAwake ? "Lyric thức: BẬT" : "Lyric thức: TẮT", 1600);
+          showUiNotice(lyricAwake ? "Lyric thức: BẬT" : "Lyric thức: TẮT", 1600);
         } else {
           settingsPage = SETTINGS_LYRICS; settingsSelected = 0;
         }
@@ -7556,10 +7513,6 @@ void setup() {
   gfx->setFont(u8g2_font_unifont_t_vietnamese1);
   ledcAttach(Pins::tftBl, 5000, 8);
   setScreenBrightness(screenBrightness);
-  analogReadResolution(12);
-  analogSetPinAttenuation(Pins::batterySense, ADC_11db);
-  sampleBattery();
-  lastBatterySample = millis();
   sampleHeadphoneDetect();
   lastHeadphoneSample = millis();
   gfx->setTextSize(1);
@@ -7638,7 +7591,6 @@ void setup() {
       showUiNotice("Không khởi động được BLE", 3000);
     }
   }
-  IosCompanion::setBatteryLevel(batteryPercent);
   watchfaceView = true; homeView = false; quickShadeView = false; notificationsView = false;
   settingsView = false; radioMenuView = false; ytmView = false; nowPlayingView = false; showLyrics = false;
   dirty = true;
@@ -7646,12 +7598,6 @@ void setup() {
 
 void loop() {
   const uint32_t nowMs = millis();
-  if (nowMs - lastBatterySample >= 30000) {
-    lastBatterySample = nowMs;
-    sampleBattery();
-    IosCompanion::setBatteryLevel(batteryPercent);
-    dirty = true;
-  }
   if (nowMs - lastHeadphoneSample >= 1000) { lastHeadphoneSample = nowMs; sampleHeadphoneDetect(); }
   audio.loop();
   server.handleClient();
@@ -7674,7 +7620,6 @@ void loop() {
     dirty = true;
   }
   prevBarkBusy = barkBusy; prevBarkOk = barkLastOk;
-  enforceBatteryPolicy();
   if (ytmView && ytmScreen == YTM_SCREEN_LOADING && nowMs - ytmLastAnim >= 250) {
     ytmLastAnim = nowMs;
     dirty = true;
@@ -7821,11 +7766,10 @@ void loop() {
   // Lower button polling load while media is active; keep settings/navigation
   // responsive when idle. The I2S DMA continues independently of this cadence.
   inputPollIntervalMs = (isPlaying || showLyrics) ? 8 : 5;
-  // Screen timeout. Weak battery disables caffeine (handled above) and ignores
-  // lyricAwake, so only find/call/notification overlays hold the display then.
+  // Screen timeout. Only caffeine, lyricAwake (when actively playing lyrics),
+  // and find/call/notification overlays hold the display awake.
   if (!displayAsleep && screenTimeout > 0 && !findAlarmActive && !notifPopupActive && !activeCallOverlay()) {
-    bool policyPause = !batteryWeak() &&
-      (caffeine || (lyricAwake && showLyrics && isPlaying && !paused && lyricCount > 0));
+    bool policyPause = caffeine || (lyricAwake && showLyrics && isPlaying && !paused && lyricCount > 0);
     if (!policyPause && (uint32_t)(nowMs - lastScreenInput) >= (uint32_t)screenTimeout * 1000UL) {
       sleepDisplay();
     }

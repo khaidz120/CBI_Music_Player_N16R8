@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.4.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.4.1) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -18,6 +18,16 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
+
+## Thay đổi từ v1.4.0 lên v1.4.1
+
+- **Loại bỏ đo pin ADC1 (GPIO1) và hiển thị `%` pin:**
+  - Xoá chân `Pins::batterySense`, biến `batteryPercent`, `batteryVolts`, `lastBatterySample`, và các hàm `sampleBattery()`, `batteryWeak()`, `enforceBatteryPolicy()`.
+  - Xoá khởi tạo ADC và chu kỳ đo pin 30 giây trong `setup()` / `loop()`.
+  - Xoá `%` pin trên thanh trạng thái (`drawStatusBar`, đồng hồ dời sang `x = 6`), bỏ dòng `Pin ...%` ở `drawWatchface`, bỏ trạng thái `PIN YẾU` ở `drawQuickShade`.
+  - Xoá các khoá `batteryPercent`, `batteryVolts`, `weakBattery` khỏi `/api/state` và gỡ chặn `caffeine` / `lyricAwake` theo mức pin yếu trên firmware và Web UI.
+  - Gỡ hàm `IosCompanion::setBatteryLevel()`, giữ cố định mức `100` cho BLE HID.
+- Nâng phiên bản firmware lên `1.4.1`.
 
 ## Thay đổi từ v1.3.0 lên v1.4.0
 
@@ -74,11 +84,8 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
   `false` sau khi khởi động lại**; bật/tắt bằng Quick Shade hoặc Web UI. Khi
   `caffeine=true`, timeout màn hình tạm hoãn.
 - **Lyric awake** (`lyricAwake`, NVS bool, mặc định `false`): khi đang phát
-  (không tạm dừng), đang hiển thị Lyrics, có lời (`lyricCount > 0`) và pin không
-  yếu thì timeout màn hình tạm hoãn.
-- **Pin yếu** (`batteryPercent > 0 && <= 15`): tự ép `caffeine=false`, **bỏ qua
-  `lyricAwake`** và hiện thông báo ngắn; API bật `caffeine` trả HTTP 409 JSON
-  `weak_battery`, Quick Shade hiển thị `PIN YẾU`.
+  (không tạm dừng), đang hiển thị Lyrics và có lời (`lyricCount > 0`) thì
+  timeout màn hình tạm hoãn.
 - **Phím vật lý đầu tiên khi màn hình đang ngủ** chỉ gọi `wakeDisplay(true)` và
   bị **nuốt** (không điều hướng, không đổi âm lượng/pause). Thức dậy cập nhật
   `lastScreenInput`, giữ nguyên `showLyrics`/màn hình hiện tại, tính lại
@@ -124,7 +131,7 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
   Alert; ô máy chủ Bark; ô **Bark key dạng password** (chỉ nhập key mới để lưu,
   không bao giờ hiển thị lại); bật/tắt **Tăng tốc BLE media**, **Bíp nhẹ qua tai
   nghe khi tìm ESP32**; nút **Tìm iPhone** và **Tìm máy ESP32 (Find)**; hiển thị
-  trạng thái Bark/HTTP gần nhất và pin yếu/màn hình ngủ.
+  trạng thái Bark/HTTP gần nhất và màn hình ngủ.
 - Toàn bộ CSS/JS/SVG vẫn inline trong `src/web_ui.h`, không CDN/font/JS ngoài.
 
 ### API, NVS & tài nguyên
@@ -132,7 +139,7 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
   `bleLinkReady`, `bleAdvertising`, `bleOnDemand`, `ancsEnabled`, `amsEnabled`,
   `bleAncsReady`, `bleAmsReady`, `findMode`, `bleMediaBoost`, `findBeep`,
   `barkEnabled`, `barkConfigured`, `barkServer`, `barkBusy`, `barkLastOk`,
-  `barkLastHttp`, `caffeine`, `weakBattery`, `screenTimeout`, `lyricAwake`,
+  `barkLastHttp`, `caffeine`, `screenTimeout`, `lyricAwake`,
   `displayAsleep`, `notificationCount`, `unreadCount`, `incomingCall`,
   `incomingCaller`, `notifications` (mảng UID/app/tiêu đề/nội dung/loại/thời
   gian/chưa đọc/đang gọi). Không bao giờ trả `barkKey`.
@@ -221,7 +228,6 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 | PCM5102A BCLK / LRCK / DIN | 4 / 5 / 6 | I2S; chân SCK của DAC nối GND |
 | TPA6132A2 CTRL / DET | 47 / 48 | Tùy chọn; bo mạch thực tế phải đưa ra được các chân này |
 | Lên / Xuống / Trái / Phải / Chọn | 38 / 39 / 40 / 41 / 42 | Nối công tắc xuống GND, dùng `INPUT_PULLUP` |
-| Đo pin ADC1 | 1 | Qua cầu phân áp 100k/100k từ pin LiPo |
 | USB D− / D+ | 19 / 20 | USB CDC gốc cho Serial/log (GPIO19/20) |
 | UART0 TX / RX | 43 / 44 | Dự phòng để phục hồi/gỡ lỗi |
 
@@ -242,12 +248,6 @@ trước khi lắp hoàn chỉnh. GPIO21 chỉ xuất PWM cho BL khi TFT có đ�
 khiển đèn nền mức logic phù hợp. Không điều khiển trực tiếp một LED từ GPIO.
 Nếu đèn nền trên bo mạch đã nối cố định lên cao, muốn chỉnh độ sáng cần thay
 driver/đường mạch.
-
-Đo pin yêu cầu cầu phân áp 100k/100k từ cực dương pin tới GPIO1, có chung GND;
-tuyệt đối không nối trực tiếp điện áp LiPo vào GPIO. Thêm tụ 100 nF từ GPIO1
-xuống GND để lọc nhiễu chuyển mạch trên mạch phân áp. Phần trăm pin chỉ là ước
-lượng thô theo điện áp, không phải đo bằng chip quản lý năng lượng. Dùng mạch
-sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt động di động.
 
 ## Đấu dây âm thanh và lưu trữ
 
@@ -480,12 +480,9 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
 | Now Playing / Lyrics | `UP/DOWN`, `LEFT/RIGHT`, `SELECT` | Âm lượng, đổi bài local (giữ Lyrics), tạm dừng/phát tiếp (giữ Select: dừng radio về Watchface / quay về Watchface với nhạc local) |
 
 ### Chính sách ngủ/thức
-- Timeout màn hình được **tạm hoãn** khi pin không yếu và một trong các điều
-  kiện đúng: `caffeine` (Keep Screen On), `scrTimeout == 0` (tắt hẹn giờ), hoặc
+- Timeout màn hình được **tạm hoãn** khi một trong các điều kiện đúng:
+  `caffeine` (Keep Screen On), `scrTimeout == 0` (tắt hẹn giờ), hoặc
   `lyricAwake && showLyrics && isPlaying && !paused && lyricCount > 0`.
-- Pin yếu (`batteryPercent` từ 1 đến 15 %): `caffeine` bị ép `false`, thông báo
-  ngắn được hiện, `lyricAwake` bị bỏ qua; sau timeout màn hình vẫn ngủ dù đang
-  hát lyric.
 - Popup ANCS / cuộc gọi đến / Find ESP32 tạm thời không để timeout tắt màn hình
   trong lúc overlay đang hoạt động; đóng overlay sẽ trở lại màn hình nền ban
   đầu.
@@ -499,9 +496,8 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
   3. **Tự mở Lyrics 15 s & giữ màn hình:** bật `caffeine`, ở Now Playing không
      bấm 15 s → tự mở Lyrics; chờ quá `scrTimeout` màn vẫn thức; tắt caffeine →
      ngủ sau timeout; đặt `scrTimeout=0` → không tự ngủ.
-  4. **Lyric awake & pin yếu:** `lyricAwake=true` giữ màn hình khi đang phát
-     lyric; tạm dừng → ngủ sau timeout; pin ≤15 % → `caffeine` tự tắt, lyricAwake
-     bị bỏ qua, API `caffeine=1` trả HTTP 409 JSON, phím đầu khi ngủ chỉ đánh
+  4. **Lyric awake:** `lyricAwake=true` giữ màn hình khi đang phát
+     lyric; tạm dừng → ngủ sau timeout; phím đầu khi ngủ chỉ đánh
      thức và giữ Lyrics.
   5. **Overlay & trở lại Lyrics:** gửi thông báo mới khi màn đang ngủ → tự thức
      + popup; phím bất kỳ đóng popup, trở lại đúng Lyrics; cuộc gọi đến: `RIGHT`
@@ -519,7 +515,7 @@ sạc/bảo vệ LiPo (có bảo vệ tế bào và đường sạc) cho hoạt 
 | `bark` | ít nhất một trong `value`, `server`, `key` | Bật/tắt Bark và/hoặc cập nhật server (chuẩn hóa, thêm `https://` nếu thiếu, bỏ `/` cuối) / key (≤128 ký tự, không khoảng trắng/điều khiển); kiểm tra hết rồi mới lưu; key không trả lại |
 | `ble_media_boost` | `value=0/1` (bắt buộc) | Bật/tắt connection interval ngắn, lưu `bleBoost` |
 | `find_beep` | `value=0/1` (bắt buộc) | Bật/tắt bíp tìm máy, lưu `findBeep` |
-| `caffeine` | `value=0/1` (bắt buộc) | Giữ màn hình (RAM-only); bật khi pin yếu trả HTTP 409 `weak_battery`; nếu đang ngủ thì đánh thức |
+| `caffeine` | `value=0/1` (bắt buộc) | Giữ màn hình (RAM-only); nếu đang ngủ thì đánh thức |
 | `screen_timeout` | `value` | Bắt buộc chuỗi chỉ gồm chữ số, giá trị thuộc `{0,30,60,120,300}`; sai trả HTTP 400 JSON; lưu `scrTimeout` |
 | `lyric_awake` | `value=0/1` (bắt buộc) | Bật/tắt Lyric awake, lưu `lyricAwake` |
 | `find_iphone` | — | Gửi Bark Critical Alert hoặc lệnh HID tùy `findMode`/Bark/Wi-Fi/BLE; trả JSON lỗi 409/503/500 khi không gửi được |
@@ -680,7 +676,7 @@ Flash app (3.116.094 / 5.242.880 B mỗi slot OTA) và 28,8 % RAM tĩnh
 
 Trước khi hàn: kiểm tra sơ đồ GPIO của đúng bo mạch carrier, cực tính
 TPA6132A2 LP/LN/RP/RN, kích thước/offset/xoay của ST7789 và tương thích PWM BLK,
-nguồn cấp SD (module 3.3 V hay 5 V), tụ 100 nF của cầu phân áp pin và mạch
+nguồn cấp SD (module 3.3 V hay 5 V) và mạch
 sạc/bảo vệ LiPo. Sau đó kiểm tra theo thứ tự: DMA TFT, gắn SD ở 10 MHz, I2S
 PCM5102A ở âm lượng thấp, TPA/giắc tai nghe và cực tính phát hiện tai nghe, rồi
 Wi-Fi + stream + lời bài hát + upload/download cổng web, kiểm tra độ liên tục
