@@ -43,8 +43,10 @@ constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
 SPIClass sdSpi(HSPI);
+// On ESP32-S3, Arduino_ESP32SPIDMA passes spi_num directly to spi_bus_initialize().
+// Arduino's FSPI macro is 0 (which collides with SPI1_HOST internal flash), so pass SPI2_HOST explicitly.
 Arduino_DataBus *bus = new Arduino_ESP32SPIDMA(Pins::tftDc, Pins::tftCs,
-    Pins::tftSck, Pins::tftMosi, GFX_NOT_DEFINED, FSPI, true);
+    Pins::tftSck, Pins::tftMosi, GFX_NOT_DEFINED, SPI2_HOST, true);
 Arduino_GFX *gfx = new Arduino_ST7789(bus, Pins::tftReset, 0, true,
     screenW, screenH, 35, 0, 35, 0);
 int16_t jpgOffsetX = 0, jpgOffsetY = 0;

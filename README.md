@@ -27,6 +27,8 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
   - Xoá `%` pin trên thanh trạng thái (`drawStatusBar`, đồng hồ dời sang `x = 6`), bỏ dòng `Pin ...%` ở `drawWatchface`, bỏ trạng thái `PIN YẾU` ở `drawQuickShade`.
   - Xoá các khoá `batteryPercent`, `batteryVolts`, `weakBattery` khỏi `/api/state` và gỡ chặn `caffeine` / `lyricAwake` theo mức pin yếu trên firmware và Web UI.
   - Gỡ hàm `IosCompanion::setBatteryLevel()`, giữ cố định mức `100` cho BLE HID.
+- **Sửa lỗi boot loop `SPI bus already initialized` trên ESP32-S3:**
+  - Đổi `FSPI` → `SPI2_HOST` (`1`) khi khởi tạo `Arduino_ESP32SPIDMA` trong `src/main.cpp` (trên ESP32-S3 Arduino core 3.x, `FSPI = 0` trùng `SPI1_HOST` của flash nội, gây `ESP_ERR_INVALID_STATE`).
 - Nâng phiên bản firmware lên `1.4.1`.
 
 ## Thay đổi từ v1.3.0 lên v1.4.0
