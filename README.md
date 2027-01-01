@@ -19,18 +19,6 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
-## Thay đổi từ v1.4.0 lên v1.4.1
-
-- **Loại bỏ đo pin ADC1 (GPIO1) và hiển thị `%` pin:**
-  - Xoá chân `Pins::batterySense`, biến `batteryPercent`, `batteryVolts`, `lastBatterySample`, và các hàm `sampleBattery()`, `batteryWeak()`, `enforceBatteryPolicy()`.
-  - Xoá khởi tạo ADC và chu kỳ đo pin 30 giây trong `setup()` / `loop()`.
-  - Xoá `%` pin trên thanh trạng thái (`drawStatusBar`, đồng hồ dời sang `x = 6`), bỏ dòng `Pin ...%` ở `drawWatchface`, bỏ trạng thái `PIN YẾU` ở `drawQuickShade`.
-  - Xoá các khoá `batteryPercent`, `batteryVolts`, `weakBattery` khỏi `/api/state` và gỡ chặn `caffeine` / `lyricAwake` theo mức pin yếu trên firmware và Web UI.
-  - Gỡ hàm `IosCompanion::setBatteryLevel()`, giữ cố định mức `100` cho BLE HID.
-- **Sửa lỗi boot loop `SPI bus already initialized` trên ESP32-S3:**
-  - Đổi `FSPI` → `SPI2_HOST` (`1`) khi khởi tạo `Arduino_ESP32SPIDMA` trong `src/main.cpp` (trên ESP32-S3 Arduino core 3.x, `FSPI = 0` trùng `SPI1_HOST` của flash nội, gây `ESP_ERR_INVALID_STATE`).
-- Nâng phiên bản firmware lên `1.4.1`.
-
 ## Thay đổi từ v1.4.1 lên v1.4.2
 
 - **Sửa lỗi thẻ SD hiển thị/tải rất lâu và rớt kết nối Web UI khi quét lại:**
@@ -44,6 +32,20 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
   - Đồng bộ lại nguồn Web UI rời dùng bước assemble `src/web_ui.h` (khớp hoàn toàn).
 - **Tài liệu & phiên bản:** cập nhật `README.md` cho cơ chế chỉ mục SD nền; nâng `firmwareVersion` lên `1.4.2`.
 - **Tài nguyên build v1.4.2:** Flash `59,4 %` (3.114.846 / 5.242.880 B), RAM tĩnh `28,8 %` (94.288 / 327.680 B).
+
+
+## Thay đổi từ v1.4.0 lên v1.4.1
+
+- **Loại bỏ đo pin ADC1 (GPIO1) và hiển thị `%` pin:**
+  - Xoá chân `Pins::batterySense`, biến `batteryPercent`, `batteryVolts`, `lastBatterySample`, và các hàm `sampleBattery()`, `batteryWeak()`, `enforceBatteryPolicy()`.
+  - Xoá khởi tạo ADC và chu kỳ đo pin 30 giây trong `setup()` / `loop()`.
+  - Xoá `%` pin trên thanh trạng thái (`drawStatusBar`, đồng hồ dời sang `x = 6`), bỏ dòng `Pin ...%` ở `drawWatchface`, bỏ trạng thái `PIN YẾU` ở `drawQuickShade`.
+  - Xoá các khoá `batteryPercent`, `batteryVolts`, `weakBattery` khỏi `/api/state` và gỡ chặn `caffeine` / `lyricAwake` theo mức pin yếu trên firmware và Web UI.
+  - Gỡ hàm `IosCompanion::setBatteryLevel()`, giữ cố định mức `100` cho BLE HID.
+- **Sửa lỗi boot loop `SPI bus already initialized` trên ESP32-S3:**
+  - Đổi `FSPI` → `SPI2_HOST` (`1`) khi khởi tạo `Arduino_ESP32SPIDMA` trong `src/main.cpp` (trên ESP32-S3 Arduino core 3.x, `FSPI = 0` trùng `SPI1_HOST` của flash nội, gây `ESP_ERR_INVALID_STATE`).
+- Nâng phiên bản firmware lên `1.4.1`.
+
 
 ## Thay đổi từ v1.3.0 lên v1.4.0
 
