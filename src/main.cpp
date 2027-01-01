@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.4.3";
+constexpr char firmwareVersion[] = "1.4.4";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -92,6 +92,9 @@ uint16_t ytmPlayingIndex = 0;
 String ytmPlayingBase;
 YtmTrack ytmPlayingTrack;
 uint8_t ytmPlayRetries = 0;
+uint32_t ytmPlaybackStartSec = 0;   // resume offset of the current YTM stream
+uint32_t ytmMonLastSec = 0;         // last decoded position seen by the stream watchdog
+uint32_t ytmMonLastAt = 0;          // last time the position advanced
 String ytmQuery, ytmQueryInput, ytmServerInput, ytmStatusMsg;
 uint8_t ytmKeyRow = 0, ytmKeyCol = 0;
 uint32_t ytmRequestToken = 0;
@@ -263,13 +266,44 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
 void clearYtmCover();
 void requestYtmCover(const String &url);
 void ytmCancelRequest();
-void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &base, bool replay);
+void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &base, bool replay, uint32_t startSec = 0);
 void ytmHandleTrackEnded();
+void drawPlaybackProgressBar(int16_t x, int16_t y, int16_t w, int16_t h,
+                             uint16_t fillColor, uint16_t trackColor);
 void togglePause();
 void saveVolumePreference();
 void setVolumeLevel(int volume, bool persist = true);
 Audio audio;
 bool radioMode = false, ytMusicMode = false, metadataPending = false, audioEnded = false;
+struct PlaybackProgressInfo { uint32_t position; uint32_t duration; bool available; };
+PlaybackProgressInfo getPlaybackProgress() {
+  PlaybackProgressInfo p{0, 0, false};
+  if (!isPlaying) return p;
+  if (!radioMode) {
+    uint32_t dur = audio.getAudioFileDuration();
+    uint32_t pos = audio.getAudioCurrentTime();
+    if (!dur) {
+      uint32_t br = audio.getBitRate();
+      uint32_t size = audio.getFileSize();
+      if (br > 0 && size > 0) dur = (uint32_t)((uint64_t)size * 8 / br);
+    }
+    if (!dur) return p;
+    if (pos > dur) pos = dur;
+    p.position = pos; p.duration = dur; p.available = true;
+    return p;
+  }
+  if (ytMusicMode && ytmPlayingFromList && ytmPlayingTrack.dur > 0) {
+    uint32_t dur = ytmPlayingTrack.dur;
+    uint32_t cur = audio.getAudioCurrentTime();
+    uint32_t wall = totalPausedMs < millis() - trackStartedAt
+                    ? (millis() - trackStartedAt - totalPausedMs) / 1000 : 0;
+    uint32_t attempt = cur > 0 ? cur : wall;
+    uint32_t pos = ytmPlaybackStartSec + attempt;
+    if (pos > dur) pos = dur;
+    p.position = pos; p.duration = dur; p.available = true;
+  }
+  return p;
+}
 char streamTitleBuffer[160] = {0};
 char id3TitleBuffer[120] = {0}, id3ArtistBuffer[120] = {0};
 bool id3TitlePending = false, id3ArtistPending = false;
@@ -458,6 +492,9 @@ void stopTrack() {
   ytmPlayingFromList = false;
   ytmPageLoading = false;
   ytmAutoNextAfterLoad = false;
+  ytmPlaybackStartSec = 0;
+  ytmMonLastSec = 0;
+  ytmMonLastAt = 0;
   ytmCancelRequest();
   nowTitle = ""; nowArtist = "";
   lyricCount = lyricIndex = 0;
@@ -1344,15 +1381,7 @@ void drawWatchface() {
       String src = ytMusicMode ? "YouTube Music" : (radioMode ? "Radio" : "Thẻ SD");
       gfx->setCursor(14, 222); gfx->print(utf8FitWidth(src, 142));
     }
-    if (!radioMode) {
-      uint32_t size = audio.getFileSize(), pos = audio.getAudioFilePosition();
-      gfx->fillRoundRect(14, 242, 142, 4, 2, 0x4208);
-      if (size) {
-        uint16_t progress = (uint64_t)pos * 142 / size;
-        if (progress > 142) progress = 142;
-        if (progress) gfx->fillRoundRect(14, 242, progress, 4, 2, uiAccent());
-      }
-    }
+    drawPlaybackProgressBar(14, 242, 142, 4, uiAccent(), 0x4208);
     gfx->setTextColor(uiMuted()); gfx->setCursor(14, 260); gfx->print("RIGHT: mở Đang phát");
   } else {
     gfx->setTextColor(uiText()); gfx->setCursor(16, 180); gfx->print(utf8FitWidth("Chọn ứng dụng để phát nhạc", 138));
@@ -2501,9 +2530,10 @@ void ytmSendProxyError(int httpCode, const String &base, int upstreamCode) {
     sendJsonError(503, "wifi_offline", "ESP32 chưa kết nối Wi-Fi có Internet/LAN.");
     return;
   }
-  String msg = upstreamCode > 0
-    ? ("YTMusicServer HTTP " + String(upstreamCode) + " (" + base + ")")
-    : ("Không kết nối được YTMusicServer (" + base + "). Kiểm tra Wi-Fi ESP32, IP/Cloudflare và server.");
+  String msg;
+  if (upstreamCode > 0) msg = "YTMusicServer HTTP " + String(upstreamCode) + " (" + base + ")";
+  else if (upstreamCode == httpErrTimeout) msg = "YTMusicServer phản hồi quá lâu (timeout) (" + base + "). Thử lại.";
+  else msg = "Không kết nối được YTMusicServer (" + base + "). Kiểm tra Wi-Fi ESP32, IP/Cloudflare và server.";
   sendJsonError(502, "ytm_unreachable", msg);
 }
 
@@ -2554,7 +2584,7 @@ void apiYtmFeedOrSearchProxy(bool isSearch) {
   }
   path += "&limit=" + String(lim) + "&page=" + String(pg) + "&meta=1";
   int code = 0;
-  String body = ytmHttpGetString(base + path, 65536, 4000, 8000, 15000, code);
+  String body = ytmHttpGetString(base + path, 65536, 5000, 10000, 20000, code);
   if (!body.length()) { ytmSendProxyError(502, base, code); return; }
   if (base != ytmActiveBase) {
     ytmActiveBase = base;
@@ -2776,10 +2806,11 @@ void ytmPlaySelected() {
   playYtmTrack(t, ytmTrackSelected, base, false);
 }
 
-void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn, bool replay) {
+void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn, bool replay, uint32_t startSec) {
   String base = ytmNormalizeUrl(baseIn);
   if (!base.length()) { showUiNotice("Server not connected"); return; }
-  String streamUrl = base + "/stream/" + t.id + ".mp3?t=0";
+  if (t.dur > 2 && startSec + 2 >= t.dur) startSec = 0;
+  String streamUrl = base + "/stream/" + t.id + ".mp3?t=" + String(startSec);
   String saveUrl = base + "/download/" + t.id + ".mp3";
   String lyricUrl = base + "/lyrics/" + t.id + ".lrc";
   ytmView = false; watchfaceView = false; homeView = false; quickShadeView = false; notificationsView = false;
@@ -2801,6 +2832,9 @@ void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn,
   ytmTrackSelected = globalIndex;
   ytmPageLoading = false;
   ytmAutoNextAfterLoad = false;
+  ytmPlaybackStartSec = startSec;
+  ytmMonLastSec = startSec;
+  ytmMonLastAt = millis();
   if (!replay) ytmPlayRetries = 0;
   requestYtmCover(base + "/cover/" + t.id + ".jpg?size=256");
   if (lyricsEnabled) requestStreamLyrics(nowTitle, nowArtist, lyricUrl);
@@ -2813,15 +2847,17 @@ void ytmHandleTrackEnded() {
   uint32_t pos = audio.getAudioCurrentTime();
   uint32_t wall = totalPausedMs < millis() - trackStartedAt
                   ? (millis() - trackStartedAt - totalPausedMs) / 1000 : 0;
-  uint32_t played = pos > 0 ? pos : wall;
+  uint32_t attempt = pos > 0 ? pos : wall;
+  uint32_t played = ytmPlaybackStartSec + attempt;
   bool premature = dur > 25 && played + 15 < dur;
-  if (premature && ytmPlayRetries < 2) {
-    // Stream stopped around the middle: reload the same track from 0s.
+  if (premature && ytmPlayRetries < 4) {
+    // Stream stopped around the middle: resume from the last played position.
     ++ytmPlayRetries;
+    uint32_t resumeSec = played > 3 ? played - 2 : 0;
     YtmTrack t = ytmPlayingTrack;
     uint16_t idx = ytmPlayingIndex;
     String base = ytmPlayingBase;
-    playYtmTrack(t, idx, base, true);
+    playYtmTrack(t, idx, base, true, resumeSec);
     return;
   }
   ytmPlayRetries = 0;
@@ -2842,6 +2878,40 @@ void ytmHandleTrackEnded() {
   }
   stopTrack();
   dirty = true;
+}
+
+void monitorYtmPlayback(uint32_t nowMs) {
+  if (!isPlaying || !radioMode || !ytMusicMode || !ytmPlayingFromList || ytmPlayingTrack.dur == 0) {
+    ytmMonLastSec = 0; ytmMonLastAt = nowMs; return;
+  }
+  if (paused) { ytmMonLastAt = nowMs; return; }
+  uint32_t dur = ytmPlayingTrack.dur;
+  uint32_t cur = ytmPlaybackStartSec + audio.getAudioCurrentTime();
+  if (cur > ytmMonLastSec + 1) {
+    ytmMonLastSec = cur;
+    ytmMonLastAt = nowMs;
+  } else if (ytmMonLastSec > 5 && cur + 5 < ytmMonLastSec && dur > 25 &&
+             ytmPlayRetries < 4) {
+    // The audio library reconnected to the original URL and restarted at t=0.
+    // Re-issue the stream at the last known position instead of replaying from 0.
+    ++ytmPlayRetries;
+    uint32_t resumeSec = ytmMonLastSec > 3 ? ytmMonLastSec - 1 : 0;
+    YtmTrack t = ytmPlayingTrack;
+    uint16_t idx = ytmPlayingIndex;
+    String base = ytmPlayingBase;
+    playYtmTrack(t, idx, base, true, resumeSec);
+    return;
+  }
+  if (ytmMonLastSec + 8 < dur && (uint32_t)(nowMs - ytmMonLastAt) >= 15000UL &&
+      ytmPlayRetries < 4) {
+    // Stalled stream (connection silently dropped): resume from the last position.
+    ++ytmPlayRetries;
+    uint32_t resumeSec = ytmMonLastSec > 3 ? ytmMonLastSec - 1 : ytmPlaybackStartSec;
+    YtmTrack t = ytmPlayingTrack;
+    uint16_t idx = ytmPlayingIndex;
+    String base = ytmPlayingBase;
+    playYtmTrack(t, idx, base, true, resumeSec);
+  }
 }
 
 String lookupLyricsOnline(const String &titleIn, const String &artistIn) {
@@ -5315,6 +5385,10 @@ void startWifiPortal() {
     state["playing"] = isPlaying; state["paused"] = paused; state["radio"] = radioMode; state["ytm"] = ytMusicMode;
     state["volume"] = audio.getVolume(); state["volumeMax"] = maxSafeVolume;
     state["muted"] = audio.getVolume() == 0;
+    PlaybackProgressInfo prog = getPlaybackProgress();
+    state["position"] = prog.position;
+    state["duration"] = prog.duration;
+    state["progress"] = prog.duration ? ((double)prog.position / (double)prog.duration) : 0.0;
     state["sd"] = sdReady; state["lyrics"] = lyricsEnabled; state["offset"] = lyricOffsetMs;
     state["scale"] = lyricScale; state["align"] = lyricAlign; state["lyrColor"] = lyricColor;
     state["layout"] = lyricLayout; state["scroll"] = lyricScroll; state["theme"] = themeMode; state["cover"] = showAlbumArt;
@@ -6603,17 +6677,33 @@ void drawNowPlayingTitle() {
   gfx->print(utf8FitWidth(sub, screenW - 16));
 }
 
-void drawNowPlayingProgress() {
-  const uint16_t blue = 0x6F8A;
-  gfx->fillRoundRect(10, 281, 150, 3, 2, uiPanel());
+void drawPlaybackProgressBar(int16_t x, int16_t y, int16_t w, int16_t h,
+                             uint16_t fillColor, uint16_t trackColor) {
+  gfx->fillRoundRect(x, y, w, h, 2, trackColor);
+  if (!isPlaying || w <= 0) return;
+  uint32_t filled = 0;
+  bool known = false;
   if (!radioMode) {
     uint32_t size = audio.getFileSize(), pos = audio.getAudioFilePosition();
     if (size) {
-      uint16_t progress = (uint64_t)pos * 150 / size;
-      if (progress > 150) progress = 150;
-      if (progress) gfx->fillRoundRect(10, 281, progress, 3, 2, blue);
+      filled = (uint32_t)((uint64_t)pos * (uint32_t)w / size);
+      known = true;
     }
   }
+  if (!known) {
+    PlaybackProgressInfo p = getPlaybackProgress();
+    if (p.available && p.duration) {
+      filled = (uint32_t)((uint64_t)p.position * (uint32_t)w / p.duration);
+      known = true;
+    }
+  }
+  if (!known) return;
+  if (filled > (uint32_t)w) filled = (uint32_t)w;
+  if (filled) gfx->fillRoundRect(x, y, (int16_t)filled, h, 2, fillColor);
+}
+
+void drawNowPlayingProgress() {
+  drawPlaybackProgressBar(10, 281, 150, 3, 0x6F8A, uiPanel());
 }
 
 void drawRadioMenu() {
@@ -7820,6 +7910,7 @@ void setup() {
   if (sdReady) pendingLibraryRescan = true;
   Audio::audio_info_callback = audioInfo;
   audio.setPinout(Pins::i2sBclk, Pins::i2sLrclk, Pins::i2sData);
+  audio.setConnectionTimeout(8000, 12000);
   setVolumeLevel(8, false);
   startWifiPortal();
   setScreenBrightness(screenBrightness);
@@ -8029,6 +8120,7 @@ void loop() {
       if (nextTrackIndexSafe(nextIdx)) playTrack(nextIdx);
     } else { stopTrack(); dirty = true; }
   }
+  monitorYtmPlayback(nowMs);
   Key inputEvent;
   if (keyEventQueue) {
     while (xQueueReceive(keyEventQueue, &inputEvent, 0) == pdTRUE) handleKey(inputEvent);
@@ -8086,9 +8178,17 @@ void loop() {
   bool directRefreshOk = !displayAsleep && nowPlayingView && !showLyrics &&
                          !findAlarmActive && !notifPopupActive && !activeCallOverlay();
   static uint32_t progressRefresh = 0;
-  if (directRefreshOk && isPlaying && !paused && !radioMode && millis() - progressRefresh >= 500) {
-    drawNowPlayingProgress(); progressRefresh = millis();
-    if (uiNotice.length() && (int32_t)(millis() - uiNoticeUntil) < 0) drawUiNoticeOverlay();
+  bool ytmProgressOk = ytMusicMode && ytmPlayingFromList && ytmPlayingTrack.dur > 0;
+  if (!displayAsleep && isPlaying && !paused && !findAlarmActive && !notifPopupActive &&
+      !activeCallOverlay() && millis() - progressRefresh >= 500) {
+    if (directRefreshOk && (!radioMode || ytmProgressOk)) {
+      drawNowPlayingProgress(); progressRefresh = millis();
+      if (uiNotice.length() && (int32_t)(millis() - uiNoticeUntil) < 0) drawUiNoticeOverlay();
+    } else if (watchfaceView && !homeView && !quickShadeView && !notificationsView &&
+               !settingsView && !radioMenuView && !ytmView && wifiUi == WIFI_UI_OFF) {
+      drawPlaybackProgressBar(14, 242, 142, 4, uiAccent(), 0x4208);
+      progressRefresh = millis();
+    }
   }
   static uint32_t lastTitleBucket = 0;
   uint32_t titleBucket = millis() / 300;

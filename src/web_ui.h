@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.4.3 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.4.4 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -55,6 +55,9 @@ h3{font-size:14px;margin:16px 0 8px;color:#c9d7ef}
 .artist,.muted{font-size:13px;color:var(--muted)}
 .small{font-size:12px}
 .source-hint{margin-top:4px;font-size:12px;color:var(--green);overflow-wrap:anywhere}
+.np-progress{margin-top:8px}
+.np-progress .meter{margin:0 0 2px}
+.np-progress .row-between{font-variant-numeric:tabular-nums;line-height:1.2}
 .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .row input:not([type=checkbox]):not([type=range]):not([type=file]),.row select{flex:1;min-width:125px}
@@ -305,6 +308,10 @@ a{color:#8fc2ff}
           <div class="title" id="title">Chưa phát nhạc</div>
           <div class="artist" id="artist"></div>
           <div class="muted small" id="playState"></div>
+          <div class="np-progress" id="npProgress" hidden>
+            <div class="meter thin"><div id="npProgressFill"></div></div>
+            <div class="row-between muted small"><span id="npPosition">0:00</span><span id="npDuration">0:00</span></div>
+          </div>
           <div class="source-hint" id="playerSourceHint" hidden></div>
         </div>
       </div>
@@ -1052,6 +1059,31 @@ async function playTrackAt(index) {
     await cmd('play', { index: index });
   } catch (_) {}
 }
+function fmtPlayTime(sec) {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), r = total % 60;
+  return h > 0 ? (h + ':' + String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0')) : (m + ':' + String(r).padStart(2, '0'));
+}
+function renderPlaybackProgress(s) {
+  const box = $('npProgress');
+  if (!box) return;
+  const pos = Number(s && s.position) || 0;
+  const dur = Number(s && s.duration) || 0;
+  const show = !!(s && s.playing && dur > 0);
+  box.hidden = !show;
+  if (!show) return;
+  let ratio = (s && s.progress !== undefined) ? Number(s.progress) : (dur > 0 ? pos / dur : 0);
+  if (!isFinite(ratio)) ratio = 0;
+  ratio = Math.max(0, Math.min(1, ratio));
+  const fill = $('npProgressFill');
+  if (fill) {
+    fill.style.transition = s.paused ? 'none' : 'width 1.4s linear';
+    fill.style.width = (ratio * 100).toFixed(1) + '%';
+  }
+  const posEl = $('npPosition'), durEl = $('npDuration');
+  if (posEl) posEl.textContent = fmtPlayTime(pos);
+  if (durEl) durEl.textContent = fmtPlayTime(dur);
+}
 function renderState(s) {
   if (!s) return;
   $('status').textContent = (s.wifiConnected ? (s.ssid || 'Wi-Fi') + ' · ' : 'Chưa có Wi-Fi · ') +
@@ -1067,6 +1099,7 @@ function renderState(s) {
   const hintEl = $('playerSourceHint');
   hintEl.hidden = !hint;
   if (hint) hintEl.textContent = hint;
+  renderPlaybackProgress(s);
 
   $('playButton').textContent = s.playing ? (s.paused ? '▶ Tiếp tục' : '⏸ Tạm dừng') : '▶ Phát / tạm dừng';
   $('muteButton').textContent = s.muted ? 'Bật tiếng' : 'Tắt tiếng';
@@ -3464,7 +3497,7 @@ async function ytmApi(path, opts) {
   else if (path.indexOf('/api/status') === 0) proxyPath = '/api/ytm/status' + path.slice('/api/status'.length);
   const sep = proxyPath.indexOf('?') >= 0 ? '&' : '?';
   const reqUrl = proxyPath + sep + 'server=' + encodeURIComponent(base);
-  const timeoutMs = (opts && opts.timeoutMs) || 18000;
+  const timeoutMs = (opts && opts.timeoutMs) || 24000;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res, text;
@@ -3587,7 +3620,8 @@ function ytmLoadFeed(tab, btn) {
   const name = tab || 'trending';
   state.ytm.tab = name;
   ytmSetActiveTab(name);
-  const q = (($('ytmQuery') && $('ytmQuery').value) || '').trim();
+  if (btn && $('ytmQuery')) $('ytmQuery').value = '';
+  const q = btn ? '' : (($('ytmQuery') && $('ytmQuery').value) || '').trim();
   if (q) {
     state.ytm.query = q;
     ytmRun('search', q, 0, false);

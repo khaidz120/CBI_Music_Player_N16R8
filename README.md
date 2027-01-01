@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.4.3) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.4.4) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -19,6 +19,24 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
+## Thay đổi từ v1.4.3 lên v1.4.4
+
+- **Sửa lỗi nhạc YTMusicServer bị ngắt giữa bài rồi phát lại từ đầu:**
+  - Firmware đặt timeout kết nối audio (`audio.setConnectionTimeout(8000, 12000)`) thay cho mức mặc định 250 ms/2700 ms, tránh thư viện tự ngắt/reconnect khi mạng chậm.
+  - Khi stream kết thúc sớm hoặc thư viện audio tự reconnect về `?t=0`, firmware phát tiếp từ vị trí đã nghe (`?t=<giây>`, lùi 1–2 giây) thay vì phát lại từ đầu; có watchdog phát hiện vị trí tụt về 0 hoặc stream đứng yên quá 15 giây (tối đa 4 lần thử mỗi bài).
+  - `ytmusicserver` v1.4.2: `/stream/<id>.mp3` dùng chung cache MP3 với `/download` — nếu đã có file đầy đủ thì trả file tĩnh có `Content-Length`, `Accept-Ranges: bytes`, hỗ trợ HTTP `Range` và `?t=<giây>` (quy đổi sang byte offset theo frame MP3, trả `206 Partial Content` + `Content-Range`); nếu chưa có thì vẫn stream ffmpeg trực tiếp và ghi cache khi stream xong.
+- **Thêm thanh tiến trình nhạc:**
+  - TFT: thanh tiến trình ở màn Now Playing và Watchface hoạt động cho cả nhạc thẻ SD lẫn YTMusicServer (dùng thời lượng bài + vị trí phát, cộng offset khi resume `?t=`).
+  - `/api/state` trả thêm `position`, `duration` (giây) và `progress` (0–1).
+  - Web UI: thẻ “Đang phát” có thanh tiến trình và thời gian `đã phát / tổng thời lượng`, cập nhật mỗi lần poll trạng thái.
+- **Sửa tab Remix báo không kết nối được:**
+  - Bấm chip danh mục trong Web UI (cả Web UI nhúng firmware và Web UI của server) luôn xóa ô tìm kiếm cũ và tải feed của danh mục đó; tránh việc query cũ (ví dụ đang có chữ “remix”) bị ghép thêm hint thành tìm kiếm sai/chậm.
+  - `ytmusicserver`: không ghép lặp hint danh mục (`remix remix` → `remix`) khi tìm kiếm trong tab.
+  - Tăng timeout proxy `/api/ytm/feed|search` của ESP32 lên 20 s (kết nối 5 s, I/O 10 s) và Web UI `ytmApi` lên 24 s; phân biệt lỗi timeout với mất kết nối trong thông báo lỗi.
+- **Tài nguyên build v1.4.4:** Flash `59,5 %` (3.118.958 / 5.242.880 B), RAM tĩnh `28,8 %` (94.296 / 327.680 B).
+- Nâng `firmwareVersion` lên `1.4.4`; `ytmusicserver` lên `1.4.2`.
+
+(Release v1.4.4: fix YTMusic stream restart, add progress bars, fix Remix tab)
 ## Thay đổi từ v1.4.2 lên v1.4.3
 
 - **Sửa lỗi "Không kết nối được tới liên kết nguồn." khi Lưu vào thẻ SD từ YTMusicServer:**

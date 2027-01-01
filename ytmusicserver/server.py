@@ -59,7 +59,7 @@ class _TimeoutSession(requests.Session if requests else object):
         kwargs["timeout"] = (7, 12)
         return super().request(method, url, **kwargs)
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 DEFAULT_UDP_PORT = int(os.environ.get("UDP_PORT", "8766"))
@@ -350,7 +350,7 @@ def get_track_page(query, page=0, limit=LIST_N):
 def effective_search_query(query, tab=""):
     q = (query or "").strip()
     hint = TAB_SEARCH_HINTS.get((tab or "").lower(), "")
-    if q and hint:
+    if q and hint and not re.search(r"(?<!\w)" + re.escape(hint) + r"(?!\w)", q, re.IGNORECASE):
         return (q + " " + hint).strip()[:160]
     return q[:120]
 
@@ -631,7 +631,8 @@ async function loadPage(kind,arg,pg,append){
 }
 function loadFeed(tab,btn){
   activeTab=tab||'trending';setActiveTab(activeTab);
-  const q=$('q').value.trim();
+  if(btn){const qi=$('q');if(qi)qi.value='';}
+  const q=btn?'':$('q').value.trim();
   if(q){searchQ=q;loadPage('search',q,0,false);}
   else{searchQ='';loadPage('feed',activeTab,0,false);}
 }
@@ -697,6 +698,103 @@ def content_disposition(disp, filename, fallback):
 
 def mp3_cache_path(vid, br):
     return os.path.join(MP3_CACHE_DIR, f"{vid}_{int(br)}.mp3")
+
+
+_MP3_BR_MPEG1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BR_MPEG2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_SR = {
+    3: (44100, 48000, 32000),  # MPEG1
+    2: (22050, 24000, 16000),  # MPEG2
+    0: (11025, 12000, 8000),   # MPEG2.5
+}
+
+
+def _mp3_frame_info(hdr):
+    """Decode a 4-byte MPEG Layer III frame header -> (frame_len, samples, rate)."""
+    if len(hdr) < 4 or hdr[0] != 0xFF or (hdr[1] & 0xE0) != 0xE0:
+        return None
+    ver = (hdr[1] >> 3) & 3
+    layer = (hdr[1] >> 1) & 3
+    if ver == 1 or layer != 1:  # only Layer III (libmp3lame output)
+        return None
+    bri = (hdr[2] >> 4) & 15
+    sri = (hdr[2] >> 2) & 3
+    pad = (hdr[2] >> 1) & 1
+    if bri in (0, 15) or sri == 3:
+        return None
+    br = (_MP3_BR_MPEG1_L3 if ver == 3 else _MP3_BR_MPEG2_L3)[bri] * 1000
+    sr = _MP3_SR[ver][sri]
+    samples = 1152 if ver == 3 else 576
+    if br <= 0 or sr <= 0:
+        return None
+    flen = (samples // 8) * br // sr + pad
+    if flen < 24:
+        return None
+    return flen, samples, sr
+
+
+def mp3_offset_for_time(path, t, br=128):
+    """Return the byte offset of the MPEG frame covering second `t` (frame aligned)."""
+    if t <= 0:
+        return 0
+    try:
+        import mmap
+        size = os.path.getsize(path)
+        if size <= 4:
+            return 0
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            pos = 0
+            if size >= 10 and bytes(mm[:3]) == b"ID3":
+                hdr = bytes(mm[:10])
+                tag_size = ((hdr[6] & 0x7F) << 21) | ((hdr[7] & 0x7F) << 14) | \
+                           ((hdr[8] & 0x7F) << 7) | (hdr[9] & 0x7F)
+                end = 10 + tag_size + (10 if (hdr[5] & 0x10) else 0)
+                if 0 < end < size:
+                    pos = end
+            end = size
+            if size > 128 and bytes(mm[size - 128:size - 125]) == b"TAG":
+                end = size - 128
+            info = _mp3_frame_info(mm[pos:pos + 4]) if pos + 4 <= end else None
+            if not info:
+                limit = min(end - 4, pos + 16384)
+                scan = pos + 1
+                while scan < limit:
+                    if mm[scan] == 0xFF and _mp3_frame_info(mm[scan:scan + 4]):
+                        pos = scan
+                        info = _mp3_frame_info(mm[pos:pos + 4])
+                        break
+                    scan += 1
+            if not info:
+                fallback = pos + int(t * int(br) * 1000 / 8)
+                return min(max(0, fallback), max(0, size - 1))
+            acc = 0.0
+            target = float(t)
+            frames = 0
+            while pos + 4 <= end and frames < 600000:
+                info = _mp3_frame_info(mm[pos:pos + 4])
+                if not info:
+                    nxt = mm.find(b"\xff", pos + 1, min(end, pos + 16384))
+                    while nxt >= 0 and (nxt + 4 > end or not _mp3_frame_info(mm[nxt:nxt + 4])):
+                        nxt = mm.find(b"\xff", nxt + 1, min(end, pos + 16384))
+                    if nxt < 0:
+                        break
+                    pos = nxt
+                    continue
+                flen, samples, sr = info
+                frame_dur = samples / float(sr)
+                if acc + frame_dur >= target:
+                    return pos
+                acc += frame_dur
+                pos += flen
+                frames += 1
+            return min(pos, max(0, size - 1))
+    except Exception:
+        try:
+            with open(path, "rb") as f:
+                sz = f.seek(0, os.SEEK_END)
+            return min(max(0, int(t * int(br) * 1000 / 8)), max(0, sz - 1))
+        except OSError:
+            return 0
 
 
 def mp3_cache_cleanup(keep_path=None):
@@ -950,7 +1048,71 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def serve_cached_mp3(self, vid, path, t, br):
+        """Serve a complete cached MP3 as a seekable HTTP file (Range friendly)."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        if size <= 0:
+            return False
+        start, end = 0, size - 1
+        partial = False
+        rng = (self.headers.get("Range") or "").strip()
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng)
+            if m:
+                s_txt, e_txt = m.groups()
+                if s_txt:
+                    start = int(s_txt)
+                    if e_txt:
+                        end = min(int(e_txt), size - 1)
+                elif e_txt:
+                    n = int(e_txt)
+                    start = max(0, size - n)
+        if start >= size:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self._cors()
+            self._resp_started = True
+            self.end_headers()
+            return True
+        if t > 0 and start == 0:
+            off = mp3_offset_for_time(path, t, br)
+            if 0 < off < size:
+                start = off
+        if start > 0:
+            partial = True
+            end = size - 1 if end < start else end
+        length = max(0, end - start + 1)
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self._cors()
+        self._resp_started = True
+        self.end_headers()
+        log("stream", vid, f"cached {start}-{end}/{size} (t={t:.0f}s)")
+        remaining = length
+        with open(path, "rb") as f:
+            f.seek(start)
+            while remaining > 0:
+                chunk = f.read(min(16384, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        return True
+
     def stream_mp3(self, vid, t, br):
+        cache_path = mp3_cache_path(vid, br)
+        if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
+            if self.serve_cached_mp3(vid, cache_path, t, br):
+                return
         if not FFMPEG:
             raise RuntimeError("ffmpeg not found. Run: pkg install ffmpeg")
         skip = set()
@@ -987,20 +1149,70 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         sent = len(first)
+        cache_tmp = None
+        cache_file = None
+        cache_done = False
+        if t <= 0:
+            try:
+                os.makedirs(MP3_CACHE_DIR, exist_ok=True)
+                fd, cache_tmp = tempfile.mkstemp(prefix="ytm_stream_", suffix=".part", dir=MP3_CACHE_DIR)
+                os.close(fd)
+                cache_file = open(cache_tmp, "wb")
+            except OSError:
+                cache_tmp = None
+                cache_file = None
         try:
             self.wfile.write(first)
+            if cache_file:
+                cache_file.write(first)
             while True:
                 chunk = proc.stdout.read(8192)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
                 sent += len(chunk)
+                if cache_file:
+                    if sent > MAX_DOWNLOAD_BYTES:
+                        try:
+                            cache_file.close()
+                        except OSError:
+                            pass
+                        cache_file = None
+                        try:
+                            os.remove(cache_tmp)
+                        except OSError:
+                            pass
+                        cache_tmp = None
+                    else:
+                        cache_file.write(chunk)
+            if cache_file:
+                cache_file.close()
+                cache_file = None
+                if cache_tmp and sent > 0 and not os.path.exists(cache_path):
+                    try:
+                        os.replace(cache_tmp, cache_path)
+                        cache_done = True
+                        cache_tmp = None
+                        mp3_cache_cleanup(keep_path=cache_path)
+                        log("stream", vid, f"cached after live stream ({sent // 1024} KB)")
+                    except OSError:
+                        pass
             log("stream", vid, f"ended ({sent // 1024} KB)")
         except OSError:
             log("stream", vid, f"client stopped ({sent // 1024} KB)")
         finally:
             proc.kill()
             proc.wait()
+            if cache_file:
+                try:
+                    cache_file.close()
+                except OSError:
+                    pass
+            if cache_tmp and not cache_done:
+                try:
+                    os.remove(cache_tmp)
+                except OSError:
+                    pass
 
     def download_mp3(self, vid, br):
         if not FFMPEG:

@@ -7,10 +7,10 @@ Mã nguồn được chuyển đổi từ [SmartPhoneMini_Public/YouTubeServer](
 ## 1. Tính năng
 
 - **Tìm kiếm & gợi ý nhạc:** `/api/feed` với 6 danh mục (`trending`, `vpop`, `usuk`, `lofi`, `ballad`, `remix`) và `/api/search` tìm theo từ khóa.
-- **Tìm kiếm theo danh mục:** khi đã nhập từ khóa, bấm một danh mục (ví dụ `Remix`) sẽ tìm `từ khóa + danh mục` (ví dụ `Sơn Tùng remix`) thay vì quay về feed mặc định.
+- **Tìm kiếm theo danh mục:** bấm một danh mục (ví dụ `Remix`) sẽ xóa ô tìm kiếm và tải feed của danh mục đó; khi tìm kiếm trong danh mục, server tự ghép thêm hint danh mục (ví dụ `Sơn Tùng` + `remix`) nếu từ khóa chưa có, không ghép lặp.
 - **Phân trang:** hỗ trợ `page`, `limit`, `meta=1` và trả về `hasMore`; Web UI có nút **Trang tiếp theo →** khi còn bài.
 - **Web UI tích hợp sẵn:** tìm kiếm, chọn danh mục, phát nhạc, ảnh bìa, lời bài hát chạy theo thời gian, tự động chuyển bài và tự phát lại khi stream dừng giữa bài.
-- **Phát & tải MP3:** stream trực tiếp `/stream/<id>.mp3` hoặc tải file hoàn chỉnh có `Content-Length` tại `/download/<id>.mp3` (tối đa 24 MB) để lưu vào thẻ SD. `/download` đệm MP3 đã chuyển mã vào thư mục tạm (`ytmusicserver_mp3_cache`, tối đa 256 MB) để lần sau trả header ngay; trước khi phát/tải sẽ probe URL upstream và tự thử client/URL khác khi googlevideo trả `403`.
+- **Phát & tải MP3:** `/stream/<id>.mp3` và `/download/<id>.mp3` dùng chung bộ đệm MP3 đã chuyển mã (`ytmusicserver_mp3_cache`, tối đa 256 MB). Khi file đã có trong bộ đệm, `/stream` trả file tĩnh có `Content-Length`, `Accept-Ranges: bytes`, hỗ trợ `Range` và `?t=<giây>` (trả `206 Partial Content`) để phát tiếp/seek chính xác; nếu chưa có, `/stream` chuyển mã ffmpeg trực tiếp và ghi lại bộ đệm khi stream xong. Trước khi phát/tải sẽ probe URL upstream và tự thử client/URL khác khi googlevideo trả `403`.
 - **Ảnh bìa JPEG vuông:** `/cover/<id>.jpg?size=300` (size 64–1024 px), tương thích `TJpgDec` trên ESP32.
 - **Lời bài hát:** tự động lấy từ **LRCLIB** → **YouTube Music (`ytmusicapi`)** → **Phụ đề YouTube (`yt-dlp`)**; trả `.lrc` đồng bộ hoặc JSON.
 - **Tự động phát tiếp:** Web UI tự chuyển bài khi hết bài; nếu stream kết thúc sớm giữa bài sẽ tải lại bài đó từ đầu (tối đa 2 lần) trước khi chuyển bài.
@@ -65,7 +65,7 @@ python3 server.py --host 0.0.0.0 --port 8765 --udp-port 8766
 Khi khởi động, server in và lưu vào `server_info.txt` thông tin dạng:
 
 ```text
-YTMusicServer v1.4.0
+YTMusicServer v1.4.2
 Bind:       0.0.0.0:8765
 Local IP:   192.168.0.5
 All IPs:    192.168.0.5
@@ -128,7 +128,7 @@ Mở `http://<LOCAL_IP>:8765/` hoặc link Cloudflare trên điện thoại/PC.
 | `GET` | `/cover/<id>.jpg?size=300` | Ảnh bìa JPEG vuông baseline (`size` 64–1024 px), có cache |
 | `GET` | `/api/lyrics/<id>?title=&artist=&dur=` | JSON lời bài hát (`ok`, `source`, `synced`, `lrc`, `plain`) |
 | `GET` | `/lyrics/<id>.lrc` | Tệp `.lrc` UTF-8 |
-| `GET` | `/stream/<id>.mp3?t=0&br=128` | Stream MP3 trực tiếp (`t`: giây bắt đầu, `br`: 64/96/128/192/256/320 kbps) |
+| `GET` | `/stream/<id>.mp3?t=0&br=128` | Stream MP3 (từ cache dạng file tĩnh hỗ trợ `Range`/`?t=`, hoặc ffmpeg trực tiếp rồi lưu cache; `t`: giây bắt đầu, `br`: 64/96/128/192/256/320 kbps) |
 | `GET` | `/download/<id>.mp3?br=128` | Tải MP3 hoàn chỉnh có `Content-Length` (tối đa 24 MB) |
 | `GET` | `/api/audio_url/<id>` | URL âm thanh gốc từ YouTube (JSON) |
 
@@ -163,7 +163,7 @@ Repo này gồm cả firmware trong thư mục gốc và server trong `ytmusicse
 
 - **TFT YTMusic:** Home → YTMusic tự dò server: URL đã cấu hình (`ytmServer`) → UDP discovery `YTMUSRV?` → URL active gần nhất (`ytmActive`) → Cloudflare URL đã lưu (`ytmPublic`) → `http://192.168.0.5:8765`.
 - **Danh sách trên TFT:** tải 10 bài/trang qua `page=0,1,2,...&limit=10&meta=1`; giữ tối đa 3 trang trong RAM; cuộn xuống cuối tự tải trang kế tiếp, cuộn lên đầu tải lại trang trước.
-- **Tự phát bài tiếp:** khi hết bài TFT tự chuyển bài kế tiếp (tải thêm trang nếu cần). Nếu stream dừng giữa bài sẽ phát lại chính bài đó từ đầu tối đa 2 lần.
+- **Tự phát bài tiếp:** khi hết bài TFT tự chuyển bài kế tiếp (và tự tải trang nếu cần). Nếu stream dừng giữa bài, firmware phát tiếp chính bài đó từ vị trí đã nghe (`?t=<giây>`) thay vì phát lại từ đầu (tối đa 4 lần thử mỗi bài).
 - **Phát nhạc:** `/stream/<id>.mp3?t=0`; ảnh bìa Now Playing tải từ `/cover/<id>.jpg?size=256`.
 - **Lưu vào thẻ SD:** dùng `/download/<id>.mp3` kèm tùy chọn lưu `/lyrics/<id>.lrc` và `/cover/<id>.jpg` (`.jpg` đặt cùng tên file nhạc).
 - **Cấu hình server:** trên TFT giữ Select ở màn hình loading/kết quả để mở bàn phím **SERVER ADDRESS**, hoặc trên Web UI firmware nhập IP / link Cloudflare tại mục **Kết nối máy chủ (IP / Cloudflare)**; lưu vào NVS `ytmServer`.
