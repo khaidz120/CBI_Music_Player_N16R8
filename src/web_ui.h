@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.4.2 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.4.3 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -2752,7 +2752,7 @@ function pollSaveProbe(id, token, tries) {
   const s = state.save;
   if (token !== s.probeToken) return;
   if (tries === undefined) tries = 0;
-  if (tries >= 60) {
+  if (tries >= 150) {
     renderProbeBox('bad', 'Kiểm tra nguồn mất quá lâu (timeout).');
     setSaveConfirm(false, 'Lưu SD');
     return;

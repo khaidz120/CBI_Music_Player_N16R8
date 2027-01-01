@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.4.2";
+constexpr char firmwareVersion[] = "1.4.3";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -4631,7 +4631,7 @@ void runSaveDownloadJob(const String &url, const String &folder, const String &f
   String finalPath = sdJoin(folder, finalName);
   // Make sure a stale temp file cannot survive a previous interrupted job.
   saveCleanupTemp(sink.tempPath);
-  int code = httpGet(url, saveSinkWriteCb, &sink, saveMaxBytes, 6000, 15000, 120000,
+  int code = httpGet(url, saveSinkWriteCb, &sink, saveMaxBytes, 10000, 90000, 180000,
                      nullptr, nullptr, savePrecheckCb, &pre);
   sink.closeFile();
   bool canceled = httpCancelRequested.load() || sink.canceled;
@@ -4746,7 +4746,9 @@ String probeSourceUrlJob(const String &url) {
   }
   String urlExt = saveUrlExt(url);
   HttpGetMeta meta; int dummySink = 0;
-  int code = httpGet(url, nullptr, nullptr, 64, 6000, 6000, 12000, nullptr, &meta, probeBlockCb, nullptr);
+  // The source server may need to transcode a track before sending headers
+  // (YouTube -> MP3). Allow up to 90s for that first response instead of 6s.
+  int code = httpGet(url, nullptr, nullptr, 64, 10000, 90000, 100000, nullptr, &meta, probeBlockCb, nullptr);
   uint64_t freeBytes = 0;
   if (sdReady) { sdLock(); if (sdReady) freeBytes = sdFreeBytes(); sdUnlock(); }
   uint64_t limit = freeBytes > 65536 ? freeBytes - 65536 : 0;

@@ -10,7 +10,7 @@ Mã nguồn được chuyển đổi từ [SmartPhoneMini_Public/YouTubeServer](
 - **Tìm kiếm theo danh mục:** khi đã nhập từ khóa, bấm một danh mục (ví dụ `Remix`) sẽ tìm `từ khóa + danh mục` (ví dụ `Sơn Tùng remix`) thay vì quay về feed mặc định.
 - **Phân trang:** hỗ trợ `page`, `limit`, `meta=1` và trả về `hasMore`; Web UI có nút **Trang tiếp theo →** khi còn bài.
 - **Web UI tích hợp sẵn:** tìm kiếm, chọn danh mục, phát nhạc, ảnh bìa, lời bài hát chạy theo thời gian, tự động chuyển bài và tự phát lại khi stream dừng giữa bài.
-- **Phát & tải MP3:** stream trực tiếp `/stream/<id>.mp3` hoặc tải file hoàn chỉnh có `Content-Length` tại `/download/<id>.mp3` (tối đa 24 MB) để lưu vào thẻ SD.
+- **Phát & tải MP3:** stream trực tiếp `/stream/<id>.mp3` hoặc tải file hoàn chỉnh có `Content-Length` tại `/download/<id>.mp3` (tối đa 24 MB) để lưu vào thẻ SD. `/download` đệm MP3 đã chuyển mã vào thư mục tạm (`ytmusicserver_mp3_cache`, tối đa 256 MB) để lần sau trả header ngay; trước khi phát/tải sẽ probe URL upstream và tự thử client/URL khác khi googlevideo trả `403`.
 - **Ảnh bìa JPEG vuông:** `/cover/<id>.jpg?size=300` (size 64–1024 px), tương thích `TJpgDec` trên ESP32.
 - **Lời bài hát:** tự động lấy từ **LRCLIB** → **YouTube Music (`ytmusicapi`)** → **Phụ đề YouTube (`yt-dlp`)**; trả `.lrc` đồng bộ hoặc JSON.
 - **Tự động phát tiếp:** Web UI tự chuyển bài khi hết bài; nếu stream kết thúc sớm giữa bài sẽ tải lại bài đó từ đầu (tối đa 2 lần) trước khi chuyển bài.

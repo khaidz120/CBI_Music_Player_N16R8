@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.4.2) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.4.3) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -19,6 +19,16 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 
+## Thay đổi từ v1.4.2 lên v1.4.3
+
+- **Sửa lỗi "Không kết nối được tới liên kết nguồn." khi Lưu vào thẻ SD từ YTMusicServer:**
+  - `/download/<id>.mp3` của `ytmusicserver` phải giải mã nguồn YouTube và chuyển mã MP3 xong mới gửi header (thường 10–25 giây cho lần đầu). Firmware chỉ chờ header 6 giây ở bước kiểm tra nguồn (`probeSourceUrlJob`) và 15 giây ở bước tải (`runSaveDownloadJob`) nên báo lỗi kết nối.
+  - Tăng thời gian chờ header khi kiểm tra nguồn lên `90 s` (tổng `100 s`), bước tải lên `90 s` (tổng `180 s`); Web UI chờ kết quả kiểm tra tới `150` lần poll.
+  - `ytmusicserver` v1.4.1: thêm bộ đệm MP3 trên đĩa (`ytmusicserver_mp3_cache`, tối đa 256 MB) để lần kiểm tra/tải đầu tiên làm nóng bộ đệm, các lần sau trả header ngay lập tức; kiểm tra URL upstream thật sự phát được bằng Range probe trước khi trả cho client; thêm client `tv_embedded` và thử lại với URL mới khi googlevideo trả `403`; `/stream` cũng tự thử lại client khác thay vì thất bại ngay.
+- **Tài nguyên build v1.4.3:** Flash `59,4 %` (3.114.870 / 5.242.880 B), RAM tĩnh `28,8 %` (94.288 / 327.680 B).
+- Nâng `firmwareVersion` lên `1.4.3`.
+
+(Release v1.4.3: fix save-to-SD probe timeout, cache YTMusicServer MP3 downloads)
 ## Thay đổi từ v1.4.1 lên v1.4.2
 
 - **Sửa lỗi thẻ SD hiển thị/tải rất lâu và rớt kết nối Web UI khi quét lại:**

@@ -59,7 +59,7 @@ class _TimeoutSession(requests.Session if requests else object):
         kwargs["timeout"] = (7, 12)
         return super().request(method, url, **kwargs)
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 DEFAULT_UDP_PORT = int(os.environ.get("UDP_PORT", "8766"))
@@ -90,12 +90,15 @@ TAB_SEARCH_HINTS = {
     "remix": "remix",
 }
 
-CLIENTS = [None, "android_vr", "ios", "web"]
+CLIENTS = [None, "android_vr", "tv_embedded", "ios", "web"]
 VID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 TRYCF_RE = re.compile(r"https://(?!api\.|www\.)[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INFO_FILE = os.path.join(BASE_DIR, "server_info.txt")
+MP3_CACHE_DIR = os.path.join(tempfile.gettempdir(), "ytmusicserver_mp3_cache")
+MAX_MP3_CACHE_BYTES = 256 * 1024 * 1024
+_download_lock = threading.Lock()
 
 FFMPEG = h.find_ffmpeg()
 CLOUDFLARED = h.find_cloudflared()
@@ -402,14 +405,42 @@ def resolve_audio(vid, client=None):
     return url, hdr, float(info.get("duration") or 0)
 
 
-def resolve_audio_with_fallback(vid):
+def audio_url_playable(url, hdr):
+    """Verify an upstream googlevideo URL really serves bytes for this IP/headers.
+
+    Some yt-dlp clients (e.g. android_vr, or web without a PO token) return a
+    URL that resolves fine but answers 403 to ffmpeg. Probe with a tiny Range
+    request so we can skip that client instead of failing playback/download.
+    """
+    if not url:
+        return False
+    headers = {str(k): str(v) for k, v in (hdr or {}).items()}
+    headers.setdefault("User-Agent", h.USER_AGENT)
+    headers.setdefault("Range", "bytes=0-1023")
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            code = getattr(resp, "status", 200)
+            return code in (200, 206) and len(resp.read(64)) > 0
+    except Exception:
+        return False
+
+
+def resolve_audio_with_fallback(vid, skip=None):
     last = "no client worked"
     for n, client in enumerate(CLIENTS):
         key = f"a:{vid}:{client}:{n}"
+        if skip and key in skip:
+            continue
         try:
             url, hdr, dur = cached(key, 1500, lambda c=client: resolve_audio(vid, c))
-            if url:
+            if url and audio_url_playable(url, hdr):
                 return url, hdr, dur, key, client
+            if url:
+                last = f"{client or 'default'}: upstream not playable (403/empty)"
+                log("resolve probe failed", vid, last)
+                with _cache_lock:
+                    _cache.pop(key, None)
         except Exception as e:
             last = f"{client or 'default'}: {e}"
             log("resolve failed", vid, last[:150])
@@ -664,6 +695,82 @@ def content_disposition(disp, filename, fallback):
     return f'{disp}; filename="{ascii_name}"; filename*=UTF-8\'\'{quoted}'
 
 
+def mp3_cache_path(vid, br):
+    return os.path.join(MP3_CACHE_DIR, f"{vid}_{int(br)}.mp3")
+
+
+def mp3_cache_cleanup(keep_path=None):
+    try:
+        entries = []
+        total = 0
+        for e in os.scandir(MP3_CACHE_DIR):
+            if not e.is_file() or not e.name.endswith(".mp3"):
+                continue
+            try:
+                st = e.stat()
+            except OSError:
+                continue
+            if keep_path and e.path == keep_path:
+                continue
+            entries.append((st.st_mtime, st.st_size, e.path))
+            total += st.st_size
+        if total <= MAX_MP3_CACHE_BYTES:
+            return
+        entries.sort()
+        for _mt, size, path in entries:
+            if total <= MAX_MP3_CACHE_BYTES:
+                break
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def encode_mp3_file(vid, br, tmp_path):
+    """Resolve upstream audio (with client fallback) and transcode to tmp_path."""
+    skip = set()
+    fails = {}
+    last_err = "no client worked"
+    for _attempt in range(max(1, len(CLIENTS) + 2)):
+        url, hdr, _dur, key, client = resolve_audio_with_fallback(vid, skip)
+        hs = "".join(f"{k}: {val}\r\n" for k, val in (hdr or {}).items())
+        cmd = [FFMPEG, "-y", "-v", "error", "-nostdin"]
+        if hs:
+            cmd += ["-headers", hs]
+        cmd += ["-i", url, "-vn", "-c:a", "libmp3lame", "-b:a", f"{br}k", "-ar", "44100", "-ac", "2", "-f", "mp3", tmp_path]
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            res = None
+            last_err = "ffmpeg timeout"
+        if res is not None and res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+            if os.path.getsize(tmp_path) > MAX_DOWNLOAD_BYTES:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise RuntimeError("File vuot gioi han 24 MB")
+            return client
+        if res is not None and res.returncode != 0:
+            last_err = res.stderr.decode("utf-8", "replace")[:200]
+        fails[key] = fails.get(key, 0) + 1
+        if fails[key] >= 2:
+            skip.add(key)
+        with _cache_lock:
+            _cache.pop(key, None)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        log("download retry", vid, f"({client or 'default'})", last_err)
+        time.sleep(0.3)
+    raise RuntimeError("ffmpeg encode failed: " + last_err)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -846,17 +953,31 @@ class Handler(BaseHTTPRequestHandler):
     def stream_mp3(self, vid, t, br):
         if not FFMPEG:
             raise RuntimeError("ffmpeg not found. Run: pkg install ffmpeg")
-        url, hdr, dur, key, client = resolve_audio_with_fallback(vid)
-        tt = max(0.0, min(t, max(0.0, dur - 1))) if dur > 0 else t
-        log("stream", vid, f"from {tt:.0f}s @ {br}k ({client or 'default'})")
-        proc, errs = start_ffmpeg_mp3(url, hdr, tt, br)
-        first = proc.stdout.read(4096)
-        if not first:
+        skip = set()
+        fails = {}
+        proc = None
+        first = b""
+        last_err = "no client worked"
+        for _attempt in range(max(1, len(CLIENTS) + 2)):
+            url, hdr, dur, key, client = resolve_audio_with_fallback(vid, skip)
+            tt = max(0.0, min(t, max(0.0, dur - 1))) if dur > 0 else t
+            log("stream", vid, f"from {tt:.0f}s @ {br}k ({client or 'default'})")
+            proc, errs = start_ffmpeg_mp3(url, hdr, tt, br)
+            first = proc.stdout.read(4096)
+            if first:
+                break
             proc.kill()
             proc.wait()
+            fails[key] = fails.get(key, 0) + 1
+            if fails[key] >= 2:
+                skip.add(key)
             with _cache_lock:
                 _cache.pop(key, None)
-            raise RuntimeError("ffmpeg produced no audio: " + (" | ".join(errs)[:200]))
+            last_err = " | ".join(errs)[:200]
+            log("stream retry", vid, f"({client or 'default'})", last_err)
+            time.sleep(0.3)
+        if not first:
+            raise RuntimeError("ffmpeg produced no audio: " + last_err)
         self.send_response(200)
         self.send_header("Content-Type", "audio/mpeg")
         self.send_header("Cache-Control", "no-store")
@@ -884,45 +1005,46 @@ class Handler(BaseHTTPRequestHandler):
     def download_mp3(self, vid, br):
         if not FFMPEG:
             raise RuntimeError("ffmpeg not found. Run: pkg install ffmpeg")
-        url, hdr, _dur, _key, client = resolve_audio_with_fallback(vid)
         meta = get_meta_cached(vid)
         label = f"{meta.get('artist', '') + ' - ' if meta.get('artist') else ''}{meta.get('title') or vid}"
         fname = h.safe_filename(label, ".mp3")
-        log("download", vid, f"@ {br}k -> {fname} ({client or 'default'})")
-        tmp_fd, tmp_path = tempfile.mkstemp(prefix="ytm_", suffix=".mp3")
-        os.close(tmp_fd)
-        try:
-            hs = "".join(f"{k}: {val}\r\n" for k, val in (hdr or {}).items())
-            cmd = [FFMPEG, "-y", "-v", "error", "-nostdin"]
-            if hs:
-                cmd += ["-headers", hs]
-            cmd += ["-i", url, "-vn", "-c:a", "libmp3lame", "-b:a", f"{br}k", "-ar", "44100", "-ac", "2", tmp_path]
-            res = subprocess.run(cmd, capture_output=True, timeout=180)
-            if res.returncode != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-                raise RuntimeError("ffmpeg encode failed: " + res.stderr.decode("utf-8", "replace")[:200])
-            size = os.path.getsize(tmp_path)
-            if size > MAX_DOWNLOAD_BYTES:
-                self.send_body(413, "text/plain; charset=utf-8", "File vuot gioi han 24 MB".encode("utf-8"))
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", content_disposition("attachment", fname, f"{vid}.mp3"))
-            self._cors()
-            self._resp_started = True
-            self.end_headers()
-            with open(tmp_path, "rb") as f:
-                while True:
-                    chunk = f.read(8192)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        cache_path = mp3_cache_path(vid, br)
+        cached_ok = os.path.exists(cache_path) and os.path.getsize(cache_path) > 0
+        if not cached_ok:
+            os.makedirs(MP3_CACHE_DIR, exist_ok=True)
+            with _download_lock:
+                if not (os.path.exists(cache_path) and os.path.getsize(cache_path) > 0):
+                    tmp_fd, tmp_path = tempfile.mkstemp(prefix="ytm_", suffix=".part", dir=MP3_CACHE_DIR)
+                    os.close(tmp_fd)
+                    try:
+                        log("download", vid, f"@ {br}k -> {fname} (encoding)")
+                        client = encode_mp3_file(vid, br, tmp_path)
+                        os.replace(tmp_path, cache_path)
+                        log("download", vid, f"cached ({client or 'default'})")
+                    finally:
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                    mp3_cache_cleanup(keep_path=cache_path)
+        size = os.path.getsize(cache_path)
+        if size > MAX_DOWNLOAD_BYTES:
+            self.send_body(413, "text/plain; charset=utf-8", "File vuot gioi han 24 MB".encode("utf-8"))
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", content_disposition("attachment", fname, f"{vid}.mp3"))
+        self._cors()
+        self._resp_started = True
+        self.end_headers()
+        with open(cache_path, "rb") as f:
+            while True:
+                chunk = f.read(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
 
 
 def udp_responder(udp_port, http_port):
