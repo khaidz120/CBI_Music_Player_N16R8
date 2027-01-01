@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.4.1";
+constexpr char firmwareVersion[] = "1.4.2";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -128,7 +128,7 @@ bool sdUserUnmounted = false, sdMountError = false;
 void sdLock();
 void sdUnlock();
 std::atomic<bool> downloadBusy{false}; // cross-core flag: web worker task <-> main loop
-volatile bool pendingLibraryRescan = false;
+std::atomic<bool> pendingLibraryRescan{false};
 uint32_t libraryVersion = 0;
 std::atomic<uint32_t> coverVersion{0};
 // Network commands from the web UI are queued (FIFO) and executed shortly
@@ -255,7 +255,6 @@ bool allDigits(const String &raw) {
   return true;
 }
 String uploadTempPath;
-void scanTracks();
 void playTrack(uint8_t index);
 bool playSdFile(const String &path);
 void playRadio(const String &url, const String &name, const String &saveUrl = "");
@@ -309,7 +308,6 @@ size_t utf8CharBytes(const String &value, size_t i);
 String utf8TruncateBytes(const String &value, size_t maxBytes);
 String sdPath(String path);
 void showUiNotice(const String &message, uint32_t durationMs = 2500);
-void scanTracks();
 void flushPendingLyricWrites();
 void processPendingPlayback();
 void pollWifiScan();
@@ -2484,6 +2482,87 @@ void ytmPersistState() {
   prefs.end();
 }
 
+String ytmResolveProxyBase(const String &overrideRaw) {
+  String ov = ytmNormalizeServerInput(overrideRaw);
+  if (ov.length()) return ov;
+  String cfg = ytmNormalizeUrl(ytmServerUrl);
+  if (cfg.length()) return cfg;
+  String act = ytmNormalizeUrl(ytmActiveBase);
+  if (act.length()) return act;
+  String pub = ytmNormalizeUrl(ytmPublicUrl);
+  if (pub.length()) return pub;
+  return ytmNormalizeUrl(String(defaultYtmServerUrl));
+}
+
+void sendJsonError(int code, const String &error, const String &message);
+
+void ytmSendProxyError(int httpCode, const String &base, int upstreamCode) {
+  if (httpCode == 503) {
+    sendJsonError(503, "wifi_offline", "ESP32 chưa kết nối Wi-Fi có Internet/LAN.");
+    return;
+  }
+  String msg = upstreamCode > 0
+    ? ("YTMusicServer HTTP " + String(upstreamCode) + " (" + base + ")")
+    : ("Không kết nối được YTMusicServer (" + base + "). Kiểm tra Wi-Fi ESP32, IP/Cloudflare và server.");
+  sendJsonError(502, "ytm_unreachable", msg);
+}
+
+void apiYtmStatusProxy() {
+  if (!WiFi.isConnected()) { ytmSendProxyError(503, "", 0); return; }
+  String base = ytmResolveProxyBase(server.hasArg("server") ? server.arg("server") : String(""));
+  if (!base.length()) { sendJsonError(400, "invalid_server", "Chưa cấu hình máy chủ YTMusicServer."); return; }
+  int code = 0;
+  String body = ytmHttpGetString(base + "/api/status", 4096, 3500, 3500, 6000, code);
+  if (!body.length()) { ytmSendProxyError(502, base, code); return; }
+  JsonDocument doc;
+  if (deserializeJson(doc, body) || !doc.is<JsonObject>() || !(doc["ok"] | false)) {
+    sendJsonError(502, "ytm_invalid", "Phản hồi trạng thái không hợp lệ từ YTMusicServer.");
+    return;
+  }
+  String pub = ytmNormalizeUrl(String(doc["publicUrl"] | ""));
+  bool changed = false;
+  if (base != ytmActiveBase) { ytmActiveBase = base; changed = true; }
+  if (pub.length() && pub != ytmPublicUrl) { ytmPublicUrl = pub; changed = true; }
+  if (changed) ytmPersistState();
+  doc["activeBase"] = base;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json; charset=utf-8", out);
+}
+
+void apiYtmFeedOrSearchProxy(bool isSearch) {
+  if (!WiFi.isConnected()) { ytmSendProxyError(503, "", 0); return; }
+  String base = ytmResolveProxyBase(server.hasArg("server") ? server.arg("server") : String(""));
+  if (!base.length()) { sendJsonError(400, "invalid_server", "Chưa cấu hình máy chủ YTMusicServer."); return; }
+  int lim = server.hasArg("limit") ? server.arg("limit").toInt() : 20;
+  if (lim < 1) lim = 20;
+  if (lim > 20) lim = 20;
+  int pg = server.hasArg("page") ? server.arg("page").toInt() : 0;
+  if (pg < 0) pg = 0;
+  String tab = server.hasArg("tab") ? server.arg("tab") : String("");
+  tab.trim();
+  String path;
+  if (isSearch) {
+    String q = server.hasArg("q") ? server.arg("q") : String("");
+    q.trim();
+    if (!q.length()) { sendJsonError(400, "missing_query", "Nhập từ khóa tìm kiếm."); return; }
+    path = "/api/search?q=" + urlEncode(q);
+    if (tab.length()) path += "&tab=" + urlEncode(tab);
+  } else {
+    if (!tab.length()) tab = "trending";
+    path = "/api/feed?tab=" + urlEncode(tab);
+  }
+  path += "&limit=" + String(lim) + "&page=" + String(pg) + "&meta=1";
+  int code = 0;
+  String body = ytmHttpGetString(base + path, 65536, 4000, 8000, 15000, code);
+  if (!body.length()) { ytmSendProxyError(502, base, code); return; }
+  if (base != ytmActiveBase) {
+    ytmActiveBase = base;
+    ytmPersistState();
+  }
+  server.send(200, "application/json; charset=utf-8", body);
+}
+
 void ytmStartRequest(uint8_t type, const String &query) {
   ytmLastReqType = type; ytmLastReqQuery = query;
   ytmResultOk = false;
@@ -3324,31 +3403,312 @@ bool sdRenameRaw(const String &oldPath, const String &newPath) {
 }
 
 struct SdStats { uint32_t folders = 0, audio = 0, lrc = 0, temp = 0; };
-void sdStatsWalk(const String &folder, uint8_t depth, SdStats &st, uint16_t &visited) {
-  if (depth > 7 || visited > 2000) return;
-  File dir = SD.open(folder);
-  if (!dir) return;
-  std::vector<String> subdirs;
-  while (visited < 2000) {
-    File f = dir.openNextFile();
-    if (!f) break;
-    ++visited;
-    String nm = sdEntryName(f);
-    String l = nm; l.toLowerCase();
-    bool skip = !nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss");
-    if (!skip) {
-      bool isDir = f.isDirectory();
-      if (isDir) {
-        ++st.folders;
-        subdirs.push_back(sdJoin(folder, nm));
-      } else if (isAudioFileName(l)) ++st.audio;
-      else if (l.endsWith(".lrc")) ++st.lrc;
-      else if (l.endsWith(".part") || l.endsWith(".tmp")) ++st.temp;
-    }
-    f.close();
+struct SdSavedEntry { String path, name, folder; uint64_t size = 0; bool hasLrc = false; };
+struct SdFolderEntry { String path, name; uint8_t depth = 0; };
+
+constexpr uint16_t sdIndexMaxVisited = 2000;
+constexpr uint8_t sdIndexMaxDepth = 7;
+constexpr uint8_t sdIndexMaxSavedDepth = 6;
+constexpr uint8_t sdIndexMaxTrackDepth = 3;
+constexpr uint16_t sdIndexMaxSaved = 300;
+constexpr uint16_t sdIndexMaxFolders = 219;
+constexpr uint16_t sdIndexMaxTempPaths = 400;
+constexpr uint16_t sdIndexMaxPending = 512;
+constexpr uint32_t sdIndexSliceUs = 3000UL;
+
+// One incremental SD index feeds the library (tracks[]), storage stats,
+// "Saved" list, folder picker and temp-file cleanup. It runs in short slices
+// from loop() and never holds sdLock() across a yield or a long scan.
+struct SdIndexCache {
+  bool valid = false;
+  bool truncated = false;
+  uint32_t updatedAt = 0;
+  uint64_t total = 0, used = 0, free = 0;
+  SdStats stats;
+  std::vector<SdSavedEntry> saved;
+  std::vector<SdFolderEntry> folders;
+  std::vector<String> tempPaths;
+};
+SdIndexCache sdIndexCache;
+std::atomic<bool> sdIndexDirty{true};
+std::atomic<uint32_t> sdIndexGen{0};
+uint32_t sdIndexLastFailAt = 0;
+
+struct SdIndexFrame { String path; uint8_t depth = 0; };
+struct SdIndexScanState {
+  bool active = false;
+  bool manual = false;
+  uint32_t gen = 0;
+  uint16_t visited = 0;
+  bool truncated = false;
+  SdStats stats;
+  uint64_t total = 0, used = 0, free = 0;
+  File dir;
+  bool dirOpen = false;
+  String curPath;
+  uint8_t curDepth = 0;
+  std::vector<SdIndexFrame> pending;
+  std::vector<String> tracksFound;
+  std::vector<SdSavedEntry> savedFound;
+  std::vector<SdFolderEntry> foldersFound;
+  std::vector<String> tempFound;
+  std::vector<SdSavedEntry> dirAudios;
+  std::vector<String> dirLrcBases;
+};
+SdIndexScanState sdIndexScan;
+
+void invalidateSdStorageCache(bool clearValues = false) {
+  sdIndexGen.fetch_add(1, std::memory_order_acq_rel);
+  sdIndexDirty.store(true, std::memory_order_release);
+  if (clearValues) {
+    sdIndexCache.valid = false;
+    sdIndexCache.truncated = false;
+    sdIndexCache.updatedAt = 0;
+    sdIndexCache.total = sdIndexCache.used = sdIndexCache.free = 0;
+    sdIndexCache.stats = SdStats{};
+    sdIndexCache.saved.clear();
+    sdIndexCache.folders.clear();
+    sdIndexCache.tempPaths.clear();
   }
-  dir.close();
-  for (auto &p : subdirs) sdStatsWalk(p, (uint8_t)(depth + 1), st, visited);
+}
+
+void sdIndexCloseDirLocked() {
+  if (sdIndexScan.dirOpen) {
+    if (sdIndexScan.dir) sdIndexScan.dir.close();
+    sdIndexScan.dirOpen = false;
+  }
+}
+
+void sdIndexFinalizeDirLocked() {
+  if (!sdIndexScan.dirAudios.empty()) {
+    for (auto &a : sdIndexScan.dirAudios) {
+      String base = a.path;
+      int dot = base.lastIndexOf('.');
+      if (dot >= 0) base = base.substring(0, dot);
+      base.toLowerCase();
+      for (auto &b : sdIndexScan.dirLrcBases) {
+        if (b == base) { a.hasLrc = true; break; }
+      }
+      if (sdIndexScan.savedFound.size() < sdIndexMaxSaved)
+        sdIndexScan.savedFound.push_back(a);
+    }
+  }
+  sdIndexScan.dirAudios.clear();
+  sdIndexScan.dirLrcBases.clear();
+}
+
+void sdIndexClearScanLocked() {
+  sdIndexCloseDirLocked();
+  sdIndexScan.active = false;
+  sdIndexScan.manual = false;
+  sdIndexScan.gen = 0;
+  sdIndexScan.visited = 0;
+  sdIndexScan.truncated = false;
+  sdIndexScan.stats = SdStats{};
+  sdIndexScan.total = sdIndexScan.used = sdIndexScan.free = 0;
+  sdIndexScan.curPath = "";
+  sdIndexScan.curDepth = 0;
+  sdIndexScan.pending.clear();
+  sdIndexScan.tracksFound.clear();
+  sdIndexScan.savedFound.clear();
+  sdIndexScan.foldersFound.clear();
+  sdIndexScan.tempFound.clear();
+  sdIndexScan.dirAudios.clear();
+  sdIndexScan.dirLrcBases.clear();
+}
+
+bool sdIndexStartLocked(bool manual) {
+  sdIndexClearScanLocked();
+  if (!sdReady) return false;
+  sdIndexScan.active = true;
+  sdIndexScan.manual = manual;
+  sdIndexScan.gen = sdIndexGen.load(std::memory_order_acquire);
+  sdIndexScan.total = SD.totalBytes();
+  sdIndexScan.used = SD.usedBytes();
+  sdIndexScan.free = sdIndexScan.total > sdIndexScan.used ? sdIndexScan.total - sdIndexScan.used : 0;
+  if (sdIndexScan.pending.capacity() < 64) sdIndexScan.pending.reserve(64);
+  if (sdIndexScan.tracksFound.capacity() < maxTracks) sdIndexScan.tracksFound.reserve(maxTracks);
+  if (sdIndexScan.savedFound.capacity() < sdIndexMaxSaved) sdIndexScan.savedFound.reserve(sdIndexMaxSaved);
+  if (sdIndexScan.foldersFound.capacity() < sdIndexMaxFolders) sdIndexScan.foldersFound.reserve(sdIndexMaxFolders);
+  if (sdIndexScan.tempFound.capacity() < sdIndexMaxTempPaths) sdIndexScan.tempFound.reserve(sdIndexMaxTempPaths);
+  if (sdIndexScan.dirAudios.capacity() < 32) sdIndexScan.dirAudios.reserve(32);
+  if (sdIndexScan.dirLrcBases.capacity() < 32) sdIndexScan.dirLrcBases.reserve(32);
+  sdIndexScan.pending.push_back({String("/"), 0});
+  return true;
+}
+
+void processSdIndexScan() {
+  if (!sdIndexScan.active) return;
+  if (!sdReady) {
+    sdLock();
+    const bool wasManual = sdIndexScan.manual;
+    sdIndexClearScanLocked();
+    sdUnlock();
+    sdIndexLastFailAt = millis();
+    sdIndexDirty.store(true, std::memory_order_release);
+    if (wasManual) pendingLibraryRescan.store(true, std::memory_order_release);
+    return;
+  }
+  if (downloadBusy.load(std::memory_order_acquire)) {
+    sdLock();
+    const bool wasManual = sdIndexScan.manual;
+    sdIndexClearScanLocked();
+    sdUnlock();
+    sdIndexDirty.store(true, std::memory_order_release);
+    if (wasManual) pendingLibraryRescan.store(true, std::memory_order_release);
+    return;
+  }
+  bool complete = false, failed = false, outdated = false, commitOk = false;
+  uint32_t scanGen = 0;
+  sdLock();
+  if (!sdReady) failed = true;
+  else if (sdIndexScan.gen != sdIndexGen.load(std::memory_order_acquire)) outdated = true;
+  else {
+    scanGen = sdIndexScan.gen;
+    const uint32_t deadlineUs = micros() + sdIndexSliceUs;
+    do {
+      if (!sdIndexScan.dirOpen) {
+        if (sdIndexScan.pending.empty()) { complete = true; break; }
+        SdIndexFrame frame = sdIndexScan.pending.back();
+        sdIndexScan.pending.pop_back();
+        if (frame.depth > sdIndexMaxDepth) { sdIndexScan.truncated = true; continue; }
+        sdIndexScan.dir = SD.open(frame.path);
+        if (!sdIndexScan.dir) {
+          if (frame.path == "/") { failed = true; break; }
+          continue;
+        }
+        if (!sdIndexScan.dir.isDirectory()) {
+          sdIndexScan.dir.close();
+          if (frame.path == "/") { failed = true; break; }
+          continue;
+        }
+        sdIndexScan.curPath = frame.path;
+        sdIndexScan.curDepth = frame.depth;
+        sdIndexScan.dirOpen = true;
+        sdIndexScan.dirAudios.clear();
+        sdIndexScan.dirLrcBases.clear();
+      }
+      if (sdIndexScan.visited >= sdIndexMaxVisited) {
+        sdIndexScan.truncated = true;
+        complete = true;
+        break;
+      }
+      File f = sdIndexScan.dir.openNextFile();
+      if (!f) {
+        sdIndexScan.dir.close();
+        sdIndexScan.dirOpen = false;
+        sdIndexFinalizeDirLocked();
+        continue;
+      }
+      ++sdIndexScan.visited;
+      String nm = sdEntryName(f);
+      bool isDir = f.isDirectory();
+      uint64_t fsize = isDir ? 0 : (uint64_t)f.size();
+      f.close();
+      String l = nm; l.toLowerCase();
+      bool skip = !nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss");
+      if (skip) continue;
+      if (isDir) {
+        uint8_t childDepth = (uint8_t)(sdIndexScan.curDepth + 1);
+        if (childDepth > sdIndexMaxDepth) { sdIndexScan.truncated = true; continue; }
+        ++sdIndexScan.stats.folders;
+        String full = sdJoin(sdIndexScan.curPath, nm);
+        if (sdIndexScan.foldersFound.size() < sdIndexMaxFolders)
+          sdIndexScan.foldersFound.push_back({full, nm, childDepth});
+        else
+          sdIndexScan.truncated = true;
+        if (sdIndexScan.pending.size() < sdIndexMaxPending)
+          sdIndexScan.pending.push_back({full, childDepth});
+        else
+          sdIndexScan.truncated = true;
+      } else {
+        String full = sdJoin(sdIndexScan.curPath, nm);
+        if (isAudioFileName(l)) {
+          ++sdIndexScan.stats.audio;
+          if (sdIndexScan.curDepth <= sdIndexMaxSavedDepth &&
+              sdIndexScan.savedFound.size() + sdIndexScan.dirAudios.size() < sdIndexMaxSaved) {
+            SdSavedEntry a;
+            a.path = full; a.name = nm; a.folder = sdIndexScan.curPath;
+            a.size = fsize; a.hasLrc = false;
+            sdIndexScan.dirAudios.push_back(a);
+          }
+          if (sdIndexScan.curDepth <= sdIndexMaxTrackDepth && sdIndexScan.tracksFound.size() < maxTracks)
+            sdIndexScan.tracksFound.push_back(full);
+        } else if (l.endsWith(".lrc")) {
+          ++sdIndexScan.stats.lrc;
+          if (sdIndexScan.dirLrcBases.size() < 500) {
+            String base = full.substring(0, full.length() - 4);
+            base.toLowerCase();
+            sdIndexScan.dirLrcBases.push_back(base);
+          }
+        } else if (l.endsWith(".part") || l.endsWith(".tmp")) {
+          ++sdIndexScan.stats.temp;
+          if (sdIndexScan.tempFound.size() < sdIndexMaxTempPaths)
+            sdIndexScan.tempFound.push_back(full);
+        }
+      }
+    } while ((int32_t)(micros() - deadlineUs) < 0);
+    if (complete) {
+      if (sdIndexScan.dirOpen) {
+        sdIndexScan.dir.close();
+        sdIndexScan.dirOpen = false;
+      }
+      sdIndexFinalizeDirLocked();
+    }
+  }
+  if (failed || outdated) {
+    sdIndexCloseDirLocked();
+    const bool wasManual = sdIndexScan.manual;
+    sdIndexClearScanLocked();
+    if (failed) {
+      sdIndexLastFailAt = millis();
+      sdIndexDirty.store(true, std::memory_order_release);
+    }
+    if (outdated) sdIndexDirty.store(true, std::memory_order_release);
+    if (wasManual && (failed || outdated)) pendingLibraryRescan.store(true, std::memory_order_release);
+  } else if (complete) {
+    std::sort(sdIndexScan.tracksFound.begin(), sdIndexScan.tracksFound.end(), [](const String &a, const String &b) {
+      return a.compareTo(b) < 0;
+    });
+    std::sort(sdIndexScan.savedFound.begin(), sdIndexScan.savedFound.end(), [](const SdSavedEntry &a, const SdSavedEntry &b) {
+      int c = strcasecmp(a.folder.c_str(), b.folder.c_str());
+      if (c == 0) c = strcasecmp(a.name.c_str(), b.name.c_str());
+      return c < 0;
+    });
+    std::sort(sdIndexScan.foldersFound.begin(), sdIndexScan.foldersFound.end(), [](const SdFolderEntry &a, const SdFolderEntry &b) {
+      int c = strcasecmp(a.path.c_str(), b.path.c_str());
+      return c < 0;
+    });
+    size_t n = sdIndexScan.tracksFound.size();
+    if (n > maxTracks) n = maxTracks;
+    for (size_t i = 0; i < n; ++i) tracks[i] = sdIndexScan.tracksFound[i];
+    for (size_t i = n; i < (size_t)trackCount; ++i) tracks[i] = "";
+    trackCount = (uint8_t)n;
+    if (!trackCount) { selected = 0; currentTrackIndex = 0; }
+    else {
+      if (selected >= trackCount) selected = (uint8_t)(trackCount - 1);
+      if (currentTrackIndex >= trackCount) currentTrackIndex = (uint8_t)(trackCount - 1);
+    }
+    ++libraryVersion;
+    dirty = true;
+
+    sdIndexCache.valid = true;
+    sdIndexCache.truncated = sdIndexScan.truncated;
+    sdIndexCache.updatedAt = millis();
+    sdIndexCache.total = sdIndexScan.total;
+    sdIndexCache.used = sdIndexScan.used;
+    sdIndexCache.free = sdIndexScan.free;
+    sdIndexCache.stats = sdIndexScan.stats;
+    sdIndexCache.saved = sdIndexScan.savedFound;
+    sdIndexCache.folders = sdIndexScan.foldersFound;
+    sdIndexCache.tempPaths = sdIndexScan.tempFound;
+    sdIndexClearScanLocked();
+
+    sdIndexDirty.store(false, std::memory_order_release);
+    if (sdIndexGen.load(std::memory_order_acquire) != scanGen)
+      sdIndexDirty.store(true, std::memory_order_release);
+  }
+  sdUnlock();
 }
 
 enum SdKind : uint8_t { SDK_OTHER = 0, SDK_DIR = 1, SDK_AUDIO = 2, SDK_LRC = 3, SDK_TEXT = 4 };
@@ -3390,20 +3750,16 @@ void apiSdStorage() {
   doc["mounted"] = sdReady;
   doc["status"] = sdMountStatusText();
   doc["busy"] = downloadBusy.load();
-  uint64_t total = 0, used = 0, free = 0;
-  SdStats st;
-  if (sdReady) {
-    sdLock();
-    if (sdReady) {
-      total = SD.totalBytes(); used = SD.usedBytes(); free = total > used ? total - used : 0;
-      uint16_t visited = 0;
-      sdStatsWalk("/", 0, st, visited);
-    }
-    sdUnlock();
-  }
-  doc["total"] = total; doc["used"] = used; doc["free"] = free;
-  doc["usedPercent"] = total ? (uint32_t)(used * 100ULL / total) : 0;
-  doc["folders"] = st.folders; doc["audioFiles"] = st.audio; doc["lrcFiles"] = st.lrc; doc["tempFiles"] = st.temp;
+  const bool scanning = sdReady && (sdIndexScan.active || sdIndexDirty.load());
+  const SdIndexCache &snap = sdIndexCache;
+  doc["scanning"] = scanning;
+  doc["libraryScanning"] = scanning;
+  doc["valid"] = snap.valid;
+  doc["truncated"] = snap.truncated;
+  doc["total"] = snap.total; doc["used"] = snap.used; doc["free"] = snap.free;
+  doc["usedPercent"] = snap.total ? (uint32_t)(snap.used * 100ULL / snap.total) : 0;
+  doc["folders"] = snap.stats.folders; doc["audioFiles"] = snap.stats.audio;
+  doc["lrcFiles"] = snap.stats.lrc; doc["tempFiles"] = snap.stats.temp;
   sendJsonDoc(200, doc);
 }
 
@@ -3490,15 +3846,22 @@ void apiSdList() {
     int end = offset + limit;
     if (end > (int)total) end = (int)total;
     for (int i = offset; i < end; ++i) page.push_back(items[i]);
-    // Expensive details (lrc lookup, folder child count) only for the returned page.
+    // Expensive details (lrc lookup, folder child count) only for the returned page,
+    // capped with a time budget so HTTP responses never stall or drop the client.
+    const uint32_t detailDeadlineMs = millis() + 180UL;
+    uint16_t detailYield = 0;
     for (auto &e : page) {
+      if ((int32_t)(millis() - detailDeadlineMs) >= 0) break;
+      if ((++detailYield & 0x07) == 0) yield();
       if (e.kind == SDK_AUDIO) e.hasLrc = SD.exists(sdLrcPathFor(e.fullPath));
       else if (e.kind == SDK_DIR) {
         File d = SD.open(e.fullPath);
         if (d) {
-          while (e.count < 500) {
+          uint16_t childYield = 0;
+          while (e.count < 60 && (int32_t)(millis() - detailDeadlineMs) < 0) {
             File c = d.openNextFile();
             if (!c) break;
+            if ((++childYield & 0x1F) == 0) yield();
             String nm = sdEntryName(c);
             String nl = nm; nl.toLowerCase();
             bool ok = nm.length() && nm[0] != '.' && !isSystemSdName(nm) && !nl.endsWith(".miss");
@@ -3529,39 +3892,6 @@ void apiSdList() {
   sendJsonDoc(200, doc);
 }
 
-struct SdFolderInfo { String path, name; uint8_t depth = 0; };
-void sdCollectFoldersRec(const String &folder, uint8_t depth, std::vector<SdFolderInfo> &out, const std::vector<String> &excludes) {
-  if (depth > 6 || out.size() >= 220) return;
-  File dir = SD.open(folder);
-  if (!dir) return;
-  std::vector<SdFolderInfo> children;
-  while (out.size() + children.size() < 220) {
-    File f = dir.openNextFile();
-    if (!f) break;
-    String nm = sdEntryName(f);
-    bool isDir = f.isDirectory();
-    f.close();
-    if (!isDir || !nm.length() || nm[0] == '.' || isSystemSdName(nm) || !validFatFilename(nm)) continue;
-    String p = sdJoin(folder, nm);
-    bool excluded = false;
-    for (auto &ex : excludes) if (ex.length() && sdStartsWithPathCI(p, ex)) { excluded = true; break; }
-    if (excluded) continue;
-    children.push_back({p, nm, (uint8_t)(depth + 1)});
-  }
-  dir.close();
-  std::sort(children.begin(), children.end(), [](const SdFolderInfo &a, const SdFolderInfo &b) {
-    return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-  });
-  for (auto &c : children) {
-    if (out.size() >= 220) break;
-    out.push_back(c);
-  }
-  for (auto &c : children) {
-    if (out.size() >= 220) break;
-    sdCollectFoldersRec(c.path, c.depth, out, excludes);
-  }
-}
-
 void apiSdFolders() {
   if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
   std::vector<String> excludes;
@@ -3579,12 +3909,20 @@ void apiSdFolders() {
       pos = sc + 1;
     }
   }
-  std::vector<SdFolderInfo> out;
-  sdLock();
+  const bool scanning = sdIndexScan.active || sdIndexDirty.load();
+  const bool valid = sdIndexCache.valid;
+  std::vector<SdFolderEntry> out;
   out.push_back({"/", "Thẻ SD", 0});
-  sdCollectFoldersRec("/", 0, out, excludes);
-  sdUnlock();
+  if (valid) {
+    for (const auto &f : sdIndexCache.folders) {
+      if (out.size() >= 220) break;
+      bool excluded = false;
+      for (const auto &ex : excludes) if (ex.length() && sdStartsWithPathCI(f.path, ex)) { excluded = true; break; }
+      if (!excluded) out.push_back(f);
+    }
+  }
   JsonDocument doc; doc["ok"] = true;
+  doc["scanning"] = scanning; doc["valid"] = valid;
   JsonArray arr = doc["folders"].to<JsonArray>();
   for (auto &f : out) {
     JsonObject o = arr.add<JsonObject>();
@@ -3594,68 +3932,30 @@ void apiSdFolders() {
 }
 
 // ---- Saved music library (Part 2) ----
-struct SavedAudioEntry { String path, name, folder; uint64_t size = 0; bool hasLrc = false; };
-void sdSavedWalk(const String &folder, uint8_t depth, std::vector<SavedAudioEntry> &out, uint16_t &visited) {
-  if (depth > 6 || out.size() >= 300 || visited > 2000) return;
-  File dir = SD.open(folder);
-  if (!dir) return;
-  while (out.size() < 300 && visited < 2000) {
-    File f = dir.openNextFile();
-    if (!f) break;
-    ++visited;
-    String nm = sdEntryName(f);
-    bool isDir = f.isDirectory();
-    String l = nm; l.toLowerCase();
-    if (!nm.length() || nm[0] == '.' || isSystemSdName(nm) || l.endsWith(".miss")) { f.close(); continue; }
-    String full = sdJoin(folder, nm);
-    if (isDir) {
-      f.close();
-      sdSavedWalk(full, depth + 1, out, visited);
-      continue;
-    }
-    if (isAudioFileName(l)) {
-      SavedAudioEntry e; e.path = full; e.name = nm; e.folder = folder;
-      e.size = (uint64_t)f.size(); e.hasLrc = SD.exists(sdLrcPathFor(full));
-      out.push_back(e);
-    }
-    f.close();
-  }
-  dir.close();
-}
-
 void apiSavedList() {
   JsonDocument doc;
   doc["ok"] = true; doc["mounted"] = sdReady; doc["status"] = sdMountStatusText();
   String q = server.hasArg("q") ? server.arg("q") : String(""); q.trim(); q.toLowerCase();
   String folderFilter = server.hasArg("folder") ? server.arg("folder") : String("");
-  std::vector<SavedAudioEntry> all;
-  if (sdReady) {
-    sdLock();
-    uint16_t visited = 0;
-    sdSavedWalk("/", 0, all, visited);
-    sdUnlock();
-  }
-  std::sort(all.begin(), all.end(), [](const SavedAudioEntry &a, const SavedAudioEntry &b) {
-    int c = strcasecmp(a.folder.c_str(), b.folder.c_str());
-    if (c == 0) c = strcasecmp(a.name.c_str(), b.name.c_str());
-    return c < 0;
-  });
+  const bool scanning = sdReady && (sdIndexScan.active || sdIndexDirty.load());
+  const bool valid = sdIndexCache.valid;
+  doc["scanning"] = scanning; doc["valid"] = valid; doc["truncated"] = sdIndexCache.truncated;
   std::vector<String> folders;
   JsonArray arr = doc["items"].to<JsonArray>();
   uint32_t total = 0;
-  for (auto &e : all) {
-    if (!folders.size() || folders.back() != e.folder) {
+  if (sdReady && valid) {
+    for (const auto &e : sdIndexCache.saved) {
       bool known = false;
-      for (auto &f : folders) if (f == e.folder) { known = true; break; }
+      for (const auto &f : folders) if (f == e.folder) { known = true; break; }
       if (!known) folders.push_back(e.folder);
+      if (folderFilter.length() && e.folder != folderFilter) continue;
+      if (q.length()) { String nl = e.name; nl.toLowerCase(); if (nl.indexOf(q) < 0) continue; }
+      JsonObject o = arr.add<JsonObject>();
+      o["path"] = e.path; o["name"] = e.name; o["folder"] = e.folder; o["size"] = e.size;
+      o["hasLrc"] = e.hasLrc;
+      o["playing"] = (isPlaying && !radioMode && currentTrackPath.length() && currentTrackPath == e.path);
+      ++total;
     }
-    if (folderFilter.length() && e.folder != folderFilter) continue;
-    if (q.length()) { String nl = e.name; nl.toLowerCase(); if (nl.indexOf(q) < 0) continue; }
-    JsonObject o = arr.add<JsonObject>();
-    o["path"] = e.path; o["name"] = e.name; o["folder"] = e.folder; o["size"] = e.size;
-    o["hasLrc"] = e.hasLrc;
-    o["playing"] = (isPlaying && !radioMode && currentTrackPath.length() && currentTrackPath == e.path);
-    ++total;
   }
   std::sort(folders.begin(), folders.end(), [](const String &a, const String &b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
   JsonArray fArr = doc["folders"].to<JsonArray>();
@@ -3809,6 +4109,7 @@ void apiSdMkdir() {
   if (parentMissing) { sendJsonError(404, "no_parent", "Thư mục cha không tồn tại."); return; }
   if (conflict) { sendJsonError(409, "exists", "Đã có tệp/thư mục cùng tên."); return; }
   if (!ok) { sendJsonError(500, "mkdir_failed", "Không tạo được thư mục."); return; }
+  invalidateSdStorageCache();
   JsonDocument doc; doc["ok"] = true; doc["path"] = path;
   sendJsonDoc(200, doc);
 }
@@ -3862,6 +4163,7 @@ void apiSdRename() {
   sdUnlock();
   if (!ok) { sendJsonError(500, "rename_failed", "Không đổi tên được (tên có thể không hợp lệ trên FAT32)."); return; }
   if (!lrcOk) { sendJsonError(500, "lrc_rename_failed", "Đã hoàn tác: không đổi tên được file .lrc đi kèm."); return; }
+  invalidateSdStorageCache();
   pendingLibraryRescan = true;
   JsonDocument doc; doc["ok"] = true; doc["path"] = newPath;
   doc["renamedLrc"] = renameLrc && lrcOk;
@@ -3933,6 +4235,7 @@ void apiSdMoveOrCopy(bool isCopy) {
   }
   sdUnlock();
   if (failed) { sendJsonError(500, isCopy ? "copy_failed" : "move_failed", "Thao tác thất bại: " + failedName); return; }
+  invalidateSdStorageCache();
   pendingLibraryRescan = true;
   JsonDocument doc; doc["ok"] = true; doc["count"] = (int)done.size();
   sendJsonDoc(200, doc);
@@ -3983,6 +4286,7 @@ void apiSdDelete() {
     if (libFile) anyLibraryChange = true;
   }
   sdUnlock();
+  if (deleted > 0) invalidateSdStorageCache();
   if (deleted > 0 && anyLibraryChange) pendingLibraryRescan = true;
   doc["deleted"] = deleted;
   doc["ok"] = deleted > 0 || errors.size() == 0;
@@ -3992,38 +4296,27 @@ void apiSdDelete() {
 void apiSdCleanTemp() {
   if (!sdReady) { sendJsonError(503, "sd_unmounted", "Chưa gắn thẻ SD."); return; }
   if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể dọn tệp tạm."); return; }
+  if (!sdIndexCache.valid || sdIndexDirty.load() || sdIndexScan.active) {
+    invalidateSdStorageCache();
+    JsonDocument doc; doc["ok"] = true; doc["pending"] = true; doc["scanning"] = true;
+    doc["deleted"] = 0; doc["freed"] = 0;
+    doc["message"] = "Đang quét thẻ SD, vui lòng thử lại sau ít giây.";
+    sendJsonDoc(202, doc); return;
+  }
   stopLocalPlaybackForSdOp();
-  sdLock();
-  std::vector<String> temps;
-  // Collect temp paths first, then remove to keep directory iteration stable.
-  struct Walker {
-    static void run(const String &folder, uint8_t depth, std::vector<String> &out) {
-      if (depth > 7 || out.size() >= 400) return;
-      File dir = SD.open(folder);
-      if (!dir) return;
-      std::vector<String> subdirs;
-      while (out.size() < 400) {
-        File f = dir.openNextFile();
-        if (!f) break;
-        String nm = sdEntryName(f); bool isDir = f.isDirectory(); f.close();
-        if (!nm.length() || nm[0] == '.' || isSystemSdName(nm)) continue;
-        String full = sdJoin(folder, nm);
-        if (isDir) subdirs.push_back(full);
-        else if (isTempSdName(nm)) out.push_back(full);
-      }
-      dir.close();
-      for (auto &p : subdirs) run(p, (uint8_t)(depth + 1), out);
-    }
-  };
-  Walker::run("/", 0, temps);
+  std::vector<String> temps = sdIndexCache.tempPaths;
   int deleted = 0; uint64_t freed = 0;
+  sdLock();
   for (auto &p : temps) {
-    File f = SD.open(p, FILE_READ);
-    size_t sz = f ? f.size() : 0;
-    if (f) f.close();
-    if (SD.remove(p)) { ++deleted; freed += sz; }
+    if (sdReady && SD.exists(p) && !sdIsDirectory(p)) {
+      File f = SD.open(p, FILE_READ);
+      size_t sz = f ? f.size() : 0;
+      if (f) f.close();
+      if (SD.remove(p)) { ++deleted; freed += sz; }
+    }
   }
   sdUnlock();
+  if (deleted > 0) invalidateSdStorageCache();
   JsonDocument doc; doc["ok"] = true; doc["deleted"] = deleted; doc["freed"] = freed;
   sendJsonDoc(200, doc);
 }
@@ -4520,6 +4813,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
   sdLock();
   if (SD.exists(temp)) SD.remove(temp);
   sdUnlock();
+  invalidateSdStorageCache();
   HttpFileSink sink; sink.path = temp;
   int code = httpGet(url, httpFileWrite, &sink, maxBytes, 6000, 15000, timeoutMs);
   sdLock();
@@ -4530,6 +4824,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
     sdLock();
     if (SD.exists(temp)) SD.remove(temp);
     sdUnlock();
+    invalidateSdStorageCache();
     if (code == httpErrTooLarge) return -3;
     return sink.failed ? -1 : -2;
   }
@@ -4543,6 +4838,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
     if (!isJpeg) {
       if (SD.exists(temp)) SD.remove(temp);
       sdUnlock();
+      invalidateSdStorageCache();
       return -4;
     }
     sdUnlock();
@@ -4552,6 +4848,7 @@ int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint3
   bool renamed = SD.rename(temp, target);
   if (!renamed && SD.exists(temp)) SD.remove(temp);
   sdUnlock();
+  invalidateSdStorageCache();
   if (!renamed) return -1;
   return (int)sink.bytes;
 }
@@ -4791,6 +5088,7 @@ void executeWebJob(uint8_t slot) {
   }
 
   if (isDownload) downloadBusy = false;
+  if (type == JOB_SAVE) invalidateSdStorageCache();
   lockWebJobs();
   WebJob &job = webJobs[slot];
   job.state = finalState;
@@ -5082,6 +5380,9 @@ void startWifiPortal() {
     }
     String body; serializeJson(state, body); server.send(200, "application/json", body);
   });
+  server.on("/api/ytm/status", HTTP_GET, [] { apiYtmStatusProxy(); });
+  server.on("/api/ytm/feed", HTTP_GET, [] { apiYtmFeedOrSearchProxy(false); });
+  server.on("/api/ytm/search", HTTP_GET, [] { apiYtmFeedOrSearchProxy(true); });
   server.on("/api/tracks", HTTP_GET, [] {
     JsonDocument doc;
     doc["libraryVersion"] = libraryVersion;
@@ -5548,6 +5849,7 @@ void startWifiPortal() {
   });
   server.on("/upload", HTTP_POST,
     [] {
+      invalidateSdStorageCache();
       sdLock();
       if (uploadFile) uploadFile.close();
       bool sawFile = uploadSawFile;
@@ -5917,12 +6219,14 @@ void startWifiPortal() {
     if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể ngắt thẻ."); return; }
     stopLocalPlaybackForSdOp();
     sdLock();
+    sdIndexClearScanLocked();
     if (sdReady) SD.end();
     sdReady = false; sdUserUnmounted = true; sdMountError = false;
     trackCount = 0; selected = 0; currentTrackIndex = 0; currentTrackPath = "";
     pendingLyricWriteCount = 0; pendingLibraryRescan = false;
     ++libraryVersion;
     sdUnlock();
+    invalidateSdStorageCache(true);
     JsonDocument d; d["ok"] = true; d["mounted"] = false; d["status"] = "unmounted";
     d["message"] = "Đã ngắt thẻ an toàn."; sendJsonDoc(200, d);
   });
@@ -5930,6 +6234,7 @@ void startWifiPortal() {
     if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, không thể gắn lại thẻ."); return; }
     stopLocalPlaybackForSdOp();
     sdLock();
+    sdIndexClearScanLocked();
     if (sdReady) SD.end();
     delay(20);
     sdSpi.begin(Pins::sdSck, Pins::sdMiso, Pins::sdMosi, Pins::sdCs);
@@ -5941,7 +6246,8 @@ void startWifiPortal() {
       ++libraryVersion;
     }
     sdUnlock();
-    if (sdReady) { pendingLibraryRescan = false; scanTracks(); }
+    invalidateSdStorageCache(true);
+    if (sdReady) pendingLibraryRescan = true;
     JsonDocument d; d["ok"] = sdReady; d["mounted"] = sdReady; d["status"] = sdMountStatusText();
     d["message"] = sdReady ? "Đã gắn lại thẻ SD." : "Không gắn được thẻ SD.";
     sendJsonDoc(200, d);
@@ -5955,6 +6261,7 @@ void startWifiPortal() {
   });
   server.on("/api/sd/upload", HTTP_POST,
     [] {
+      invalidateSdStorageCache();
       if (sdUploadActive) {
         sdLock();
         if (sdUploadFile) sdUploadFile.close();
@@ -5986,6 +6293,7 @@ void startWifiPortal() {
       }
       doc["ok"] = anySaved && errors.size() == 0;
       doc["savedCount"] = (int)saved.size(); doc["errorCount"] = (int)errors.size();
+      if (anySaved) invalidateSdStorageCache();
       if (libChanged) pendingLibraryRescan = true;
       if (coverChanged) ++coverVersion;
       sdUploadResultCount = 0; sdUploadRequestActive = false;
@@ -6274,43 +6582,6 @@ void processLocalMetadata() {
         }
       }
     }
-  }
-}
-
-void scanTracksInDir(File dir, uint8_t depth) {
-  while (trackCount < maxTracks) {
-    File f = dir.openNextFile();
-    if (!f) break;
-    String path = f.path();
-    if (!path.length()) path = f.name();
-    path = sdPath(path);
-    if (f.isDirectory()) {
-      String base = path; int slash = base.lastIndexOf('/'); if (slash >= 0) base = base.substring(slash + 1);
-      if (depth < 3 && base.length() && !base.startsWith(".") && !base.equalsIgnoreCase("System Volume Information"))
-        scanTracksInDir(f, depth + 1);
-    } else if (isAudioFileName(path)) {
-      tracks[trackCount++] = path;
-    }
-    f.close();
-  }
-}
-
-void scanTracks() {
-  if (downloadBusy) { pendingLibraryRescan = true; return; }
-  ++libraryVersion;
-  trackCount = 0;
-  sdLock();
-  if (!sdReady) { sdUnlock(); selected = 0; currentTrackIndex = 0; return; }
-  File root = SD.open("/");
-  if (!root) { sdUnlock(); selected = 0; currentTrackIndex = 0; return; }
-  scanTracksInDir(root, 0);
-  root.close();
-  sdUnlock();
-  std::sort(tracks, tracks + trackCount, [](const String &a, const String &b) { return a.compareTo(b) < 0; });
-  if (!trackCount) { selected = 0; currentTrackIndex = 0; }
-  else {
-    if (selected >= trackCount) selected = trackCount - 1;
-    if (currentTrackIndex >= trackCount) currentTrackIndex = trackCount - 1;
   }
 }
 
@@ -7544,7 +7815,7 @@ void setup() {
   sdReady = SD.begin(Pins::sdCs, sdSpi, 10000000, "/sd", 10);
   sdUserUnmounted = false;
   sdMountError = !sdReady;
-  if (sdReady) scanTracks();
+  if (sdReady) pendingLibraryRescan = true;
   Audio::audio_info_callback = audioInfo;
   audio.setPinout(Pins::i2sBclk, Pins::i2sLrclk, Pins::i2sData);
   setVolumeLevel(8, false);
@@ -7644,12 +7915,24 @@ void loop() {
       dirty = true;
     }
   }
-  if (pendingLibraryRescan && !downloadBusy) {
-    pendingLibraryRescan = false;
+  bool manualRescan = false;
+  if (!downloadBusy.load() && pendingLibraryRescan.exchange(false)) {
     if (isPlaying && !radioMode) stopTrack();
-    scanTracks();
+    invalidateSdStorageCache();
     dirty = true;
+    manualRescan = true;
   }
+  if (sdReady && !downloadBusy.load() && !sdIndexScan.active &&
+      (manualRescan || sdIndexDirty.load() || !sdIndexCache.valid)) {
+    if (manualRescan || !sdIndexLastFailAt ||
+        (uint32_t)(nowMs - sdIndexLastFailAt) >= 2500UL) {
+      sdLock();
+      if (sdReady && !downloadBusy.load() && !sdIndexScan.active)
+        sdIndexStartLocked(manualRescan);
+      sdUnlock();
+    }
+  }
+  processSdIndexScan();
   if (wifiConnecting) {
     wl_status_t wifiStatus = WiFi.status();
     bool sameSsid = wifiStatus == WL_CONNECTED && WiFi.SSID() == wifiSsid;

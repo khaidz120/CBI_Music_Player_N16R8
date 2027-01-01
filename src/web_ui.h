@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.4.1 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.4.2 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -826,7 +826,7 @@ const state = {
   view: 'control', pollBusy: false, lastState: null, toastTimer: null,
   libraryVersion: -1, tracks: [], savedSummaryVersion: -1, savedCount: 0,
   wifiScanTimer: null, legacyPollTimer: null,
-  saved: { open: false, items: [], folders: [], total: 0, folder: '', q: '', mounted: false, busy: false, loadSeq: 0, searchTimer: null, prevFolder: undefined },
+  saved: { open: false, items: [], folders: [], total: 0, folder: '', q: '', mounted: false, busy: false, loadSeq: 0, searchTimer: null, scanTimer: null, prevFolder: undefined },
   mgr: {
     path: '/', parent: '/', filter: 'all', sort: 'name', order: 'asc', q: '', viewMode: 'list',
     entries: [], total: 0, offset: 0, limit: 48, hasMore: false, selected: new Set(),
@@ -882,6 +882,7 @@ function syncBodyLock() {
   document.body.classList.toggle('no-scroll', !!openOverlay);
 }
 function closeActionSheet() { $('actionOverlay').classList.remove('show'); syncBodyLock(); }
+let actionSheetBusy = false;
 function openActionSheet(title, subtitle, actions) {
   $('actionTitle').textContent = title || '';
   $('actionSub').textContent = subtitle || '';
@@ -895,14 +896,13 @@ function openActionSheet(title, subtitle, actions) {
     b.disabled = !!a.disabled;
     b.innerHTML = (a.icon ? '<span style="display:inline-flex;width:22px;height:22px;flex:none">' + a.icon + '</span>' : '') + '<span>' + esc(a.label) + '</span>';
     b.addEventListener('click', async () => {
-      if (a.disabled) return;
-      if (dialogState && dialogState.busy) return;
-      dialogState.busy = true;
+      if (a.disabled || actionSheetBusy) return;
+      actionSheetBusy = true;
       closeActionSheet();
       try {
         if (a.onClick) { try { await a.onClick(); } catch (e) { toast(e.message || String(e)); } }
       } finally {
-        dialogState.busy = false;
+        actionSheetBusy = false;
       }
     });
     list.appendChild(b);
@@ -1207,7 +1207,10 @@ function renderState(s) {
       list.setAttribute('data-rendered-ver', String(ver));
     }
   }
-  if (ver !== state.savedSummaryVersion) refreshSavedSummary();
+  if (ver !== state.savedSummaryVersion) {
+    if (state.saved.open) loadSaved(false);
+    else refreshSavedSummary();
+  }
 }
 async function pollState() {
   if (state.pollBusy) return;
@@ -1274,6 +1277,7 @@ async function saveBarkKey() {
   } catch (_) {}
 }
 let savedSummaryBusy = false;
+let savedSummaryTimer = null;
 async function refreshSavedSummary(force) {
   if (savedSummaryBusy) return;
   if (!force && state.saved.open) return;
@@ -1282,10 +1286,15 @@ async function refreshSavedSummary(force) {
     const data = await apiGet('/api/saved', 20000);
     const items = Array.isArray(data.items) ? data.items : [];
     state.savedCount = items.length;
-    state.savedSummaryVersion = state.lastState ? state.lastState.libraryVersion : state.savedSummaryVersion;
     const badge = $('savedBadge');
     badge.hidden = state.savedCount <= 0;
     badge.textContent = String(state.savedCount);
+    if (data.scanning) {
+      clearTimeout(savedSummaryTimer);
+      savedSummaryTimer = setTimeout(() => { if (!document.hidden) refreshSavedSummary(true); }, 700);
+      return;
+    }
+    state.savedSummaryVersion = state.lastState ? state.lastState.libraryVersion : state.savedSummaryVersion;
   } catch (e) {
     // badge is optional; keep the last value
   } finally { savedSummaryBusy = false; }
@@ -1402,6 +1411,7 @@ function openSavedDrawer() {
 }
 function closeSavedDrawer() {
   state.saved.open = false;
+  clearTimeout(state.saved.scanTimer);
   $('savedOverlay').classList.remove('show');
   syncBodyLock();
 }
@@ -1426,6 +1436,13 @@ async function loadSaved(showToast) {
     if (seq !== state.saved.loadSeq) return;
     state.saved.busy = false;
     renderSavedData(data);
+    if (data && data.scanning) {
+      clearTimeout(state.saved.scanTimer);
+      state.saved.scanTimer = setTimeout(() => {
+        if (!document.hidden && state.saved.open) loadSaved(false);
+      }, 700);
+      return;
+    }
     if (showToast) toast('Đã quét lại nhạc đã lưu.');
   } catch (e) {
     if (seq !== state.saved.loadSeq) return;
@@ -1454,14 +1471,22 @@ function renderSavedData(data) {
   if (state.saved.folder && state.saved.folders.indexOf(state.saved.folder) < 0) state.saved.folder = '';
   if (state.saved.prevFolder !== undefined && state.saved.prevFolder && !state.saved.folder) loadSaved(false);
   state.saved.prevFolder = state.saved.folder;
+  const scanning = !!data.scanning;
+  const valid = data.valid !== false;
   $('savedSummary').textContent = state.saved.total + ' bài' + (state.saved.mounted ? '' : ' · Chưa gắn thẻ SD') +
-    (state.saved.folder ? ' · ' + (state.saved.folder === '/' ? '/' : state.saved.folder) : '');
+    (state.saved.folder ? ' · ' + (state.saved.folder === '/' ? '/' : state.saved.folder) : '') +
+    (scanning ? ' · Đang cập nhật…' : '');
   renderSavedChips();
   const list = $('savedList');
   if (!state.saved.mounted) {
     list.innerHTML = emptyStateHtml(SVG.sd, 'Chưa gắn thẻ SD',
       'Thẻ SD chưa được gắn hoặc đã được ngắt an toàn. Gắn lại thẻ để xem nhạc đã lưu.',
       '<button type="button" class="primary" data-saved-action="remount">Gắn lại SD</button>');
+    return;
+  }
+  if (scanning && !valid) {
+    list.innerHTML = emptyStateHtml(SVG.sd, 'Đang quét thẻ SD…',
+      'Hệ thống đang đọc thư mục trên thẻ theo từng bước để giữ kết nối ổn định. Danh sách sẽ tự cập nhật.');
     return;
   }
   if (!state.saved.items.length) {
@@ -1570,18 +1595,25 @@ function setMgrBusyInfo(text) { const el = $('mgrBusyInfo'); if (el) el.textCont
 function renderStorage(st) {
   if (!st) return;
   const pill = $('sdStatusPill');
-  if (st.mounted) { pill.textContent = 'Đã gắn'; pill.className = 'pill ok'; }
+  if (st.mounted && st.scanning && !st.valid) { pill.textContent = 'Đang quét…'; pill.className = 'pill warn'; }
+  else if (st.mounted) { pill.textContent = st.scanning ? 'Đang cập nhật…' : 'Đã gắn'; pill.className = 'pill ok'; }
   else if (st.status === 'unmounted') { pill.textContent = 'Chưa gắn'; pill.className = 'pill warn'; }
   else { pill.textContent = 'Lỗi thẻ SD'; pill.className = 'pill bad'; }
   const pct = Math.max(0, Math.min(100, Number(st.usedPercent) || 0));
   $('sdMeterFill').style.width = pct + '%';
-  $('sdUsedText').textContent = 'Đã dùng ' + fmtBytes(st.used) + ' / ' + fmtBytes(st.total) + ' (' + pct + '%)';
-  $('sdFreeText').textContent = 'Còn trống ' + fmtBytes(st.free);
+  if (st.mounted && st.scanning && !st.valid) {
+    $('sdUsedText').textContent = 'Đang tính dung lượng…';
+    $('sdFreeText').textContent = 'Danh sách tệp vẫn dùng bình thường';
+  } else {
+    $('sdUsedText').textContent = 'Đã dùng ' + fmtBytes(st.used) + ' / ' + fmtBytes(st.total) + ' (' + pct + '%)';
+    $('sdFreeText').textContent = 'Còn trống ' + fmtBytes(st.free);
+  }
   const stats = [];
   stats.push('<span class="pill blue">' + (st.folders || 0) + ' thư mục</span>');
   stats.push('<span class="pill ok">' + (st.audioFiles || 0) + ' bài nhạc</span>');
   stats.push('<span class="pill">' + (st.lrcFiles || 0) + ' lời .lrc</span>');
   if (st.tempFiles) stats.push('<span class="pill warn">' + st.tempFiles + ' tệp tạm</span>');
+  if (st.truncated) stats.push('<span class="pill warn">Quét nhanh (giới hạn)</span>');
   $('sdStats').innerHTML = stats.join('');
   const busy = !!st.busy || state.uploads.active;
   $('sdUnmountBtn').disabled = !st.mounted || busy;
@@ -1599,6 +1631,12 @@ async function refreshStorage() {
       state.mgr.unmounted = true;
       state.mgr.entries = []; state.mgr.total = 0; state.mgr.hasMore = false; state.mgr.error = '';
       renderMgrBreadcrumb(); renderMgrList();
+    }
+    if ((st.scanning || st.libraryScanning) && state.view === 'manager') {
+      clearTimeout(state.storageRetryTimer);
+      state.storageRetryTimer = setTimeout(() => {
+        if (!document.hidden && state.view === 'manager' && !state.mgr.busy) refreshStorage();
+      }, st.libraryScanning ? 700 : 1800);
     }
     return st;
   } catch (e) {
@@ -1740,8 +1778,8 @@ async function loadMgrList(opts) {
 }
 async function refreshManager() {
   if (state.view !== 'manager') return;
-  await refreshStorage();
-  await loadMgrList({ keepSelection: true });
+  loadMgrList({ keepSelection: true });
+  refreshStorage();
 }
 function openMgrFolder(path) {
   state.mgr.path = path || '/';
@@ -1936,13 +1974,21 @@ async function renameMgrEntry(entry) {
   toast('Đã đổi tên thành: ' + baseName(res.path || ''));
   await afterSdMutation();
 }
+async function fetchSdFolders(qs, timeoutMs) {
+  const deadline = Date.now() + 20000;
+  for (;;) {
+    const data = await apiGet('/api/sd/folders' + (qs || ''), timeoutMs || 15000);
+    if (!data || !data.scanning || Date.now() >= deadline) return data || { folders: [] };
+    await new Promise(resolve => setTimeout(resolve, 450));
+  }
+}
 async function moveOrCopyEntries(paths, isCopy, excludePaths) {
   if (!paths || !paths.length) return;
   if (!Array.isArray(excludePaths)) excludePaths = excludePaths ? [excludePaths] : [];
   let folders;
   try {
     const qs = excludePaths.length ? '?exclude=' + excludePaths.map(encodeURIComponent).join(';') : '';
-    const data = await apiGet('/api/sd/folders' + qs, 20000);
+    const data = await fetchSdFolders(qs, 20000);
     folders = Array.isArray(data.folders) ? data.folders : [];
   } catch (e) { toast(e.message || 'Không đọc được danh sách thư mục.', 4500); return; }
   const options = folders.map(f => ({
@@ -2036,8 +2082,7 @@ async function afterSdMutation(opts) {
   if (!opts.keepSelection) { clearMgrSelection(); updateMgrSelectBtn(); }
   pollState();
   if (state.view === 'manager') {
-    await refreshStorage();
-    await loadMgrList({ keepSelection: !!opts.keepSelection });
+    await Promise.all([refreshStorage(), loadMgrList({ keepSelection: !!opts.keepSelection })]);
   }
   if (state.saved.open) await loadSaved(false);
   else await refreshSavedSummary(true);
@@ -2075,25 +2120,48 @@ async function cleanMgrTemp() {
   const go = await showDialog({
     title: 'Dọn tệp tạm?',
     body: '<p>Xóa tất cả tệp tạm <b>.part</b> / <b>.tmp</b> còn sót trên thẻ SD?</p><p class="hint">Không ảnh hưởng tệp nhạc hoặc lời đã lưu hoàn chỉnh.</p>',
-    actions: [{ label: 'Hủy' }, { label: 'Dọn tệp tạm', cls: 'primary', onClick: async () => {
+    actions: [{ label: 'Hủy' }, { label: 'Dọn tệp tạm', cls: 'primary', onClick: async ctx => {
       try { return await apiPost('/api/sd/clean_temp', {}, 60000); }
       catch (e) { ctx.setError(e.message || 'Không dọn được tệp tạm.'); return false; }
     } }]
   });
   if (!go) return;
+  if (go.pending) {
+    toast(go.message || 'Đang quét thẻ SD, vui lòng thử lại sau ít giây.', 3200);
+    await afterSdMutation();
+    return;
+  }
   const deleted = go.deleted !== undefined ? go.deleted : 0;
   toast(deleted ? ('Đã xóa ' + deleted + ' tệp tạm' + (go.freed ? ', giải phóng ' + fmtBytes(go.freed) : '') + '.') : 'Không có tệp tạm nào để xóa.');
   await afterSdMutation();
 }
-function rescanMgrLibrary() {
-  apiPost('/api/sd/rescan', {}, 20000).then(() => {
-    toast('Đã gửi yêu cầu quét lại thư viện SD.');
-    setTimeout(async () => {
-      await pollState();
-      if (state.view === 'manager') { await refreshStorage(); await loadMgrList({ keepSelection: true }); }
-      if (state.saved.open) loadSaved(false);
-    }, 1300);
-  }).catch(e => toast(e.message || 'Không gửi được yêu cầu quét lại.', 4500));
+async function rescanMgrLibrary() {
+  const refreshAfter = async () => {
+    await pollState();
+    if (state.view === 'manager') await loadMgrList({ keepSelection: true });
+    if (state.saved.open) await loadSaved(false);
+    else await refreshSavedSummary(true);
+  };
+  try {
+    await apiPost('/api/sd/rescan', {}, 20000);
+    toast('Đang quét lại thư viện SD…', 3200);
+    if (state.view === 'manager') {
+      const st = await refreshStorage();
+      if (st && (st.libraryScanning || st.scanning)) {
+        const deadline = Date.now() + 25000;
+        const wait = async () => {
+          if (document.hidden) return;
+          if (Date.now() > deadline) { await refreshAfter(); return; }
+          const cur = await refreshStorage();
+          if (cur && (cur.libraryScanning || cur.scanning)) setTimeout(wait, 500);
+          else await refreshAfter();
+        };
+        setTimeout(wait, 450);
+        return;
+      }
+    }
+    await refreshAfter();
+  } catch (e) { toast(e.message || 'Không gửi được yêu cầu quét lại.', 4500); }
 }
 function triggerUploadPicker() {
   if (state.uploads.active) { toast('Đang tải tệp lên, hãy chờ hoặc hủy trước.'); return; }
@@ -2260,7 +2328,7 @@ function finishUploads() {
   else toast('Đã tải lên SD ' + u.saved + ' tệp.', 3500);
   setTimeout(async () => {
     await pollState();
-    if (state.view === 'manager') { await refreshStorage(); await loadMgrList({ keepSelection: true }); }
+    if (state.view === 'manager') await Promise.all([refreshStorage(), loadMgrList({ keepSelection: true })]);
     if (state.saved.open) await loadSaved(false);
     else await refreshSavedSummary(true);
     const s = await refreshStorage();
@@ -2549,7 +2617,7 @@ async function openSaveSheet(override) {
   try {
     [optRes, foldRes, stRes] = await Promise.allSettled([
       apiGet('/api/save/options', 15000),
-      apiGet('/api/sd/folders', 15000),
+      fetchSdFolders('', 15000),
       apiGet('/api/save/status', 10000)
     ]);
   } catch (e) { optRes = { status: 'rejected', reason: e }; foldRes = { status: 'rejected', reason: e }; stRes = { status: 'rejected', reason: e }; }
@@ -3296,8 +3364,8 @@ async function syncManagerOnLibraryChange() {
   if (ver === state.mgrSeenVer) return;
   state.mgrSeenVer = ver;
   if (state.mgr.busy || state.mgr.loadingMore || state.uploads.active || state.save.active) return;
-  await refreshStorage();
-  await loadMgrList({ keepSelection: true });
+  loadMgrList({ keepSelection: true });
+  refreshStorage();
 }
 function initApp() {
   bindEvents();
@@ -3387,18 +3455,25 @@ function ytmSetStatus(kind, text) {
     box.innerHTML = '<div class="ytm-empty muted small' + (kind === 'error' ? ' ytm-error' : '') + '">' + esc(text || '') + '</div>';
   }
 }
-async function ytmApi(path) {
+async function ytmApi(path, opts) {
   const base = ytmBase();
   if (!base) throw new Error('Chưa cấu hình máy chủ YTMusicServer.');
+  let proxyPath = path;
+  if (path.indexOf('/api/feed') === 0) proxyPath = '/api/ytm/feed' + path.slice('/api/feed'.length);
+  else if (path.indexOf('/api/search') === 0) proxyPath = '/api/ytm/search' + path.slice('/api/search'.length);
+  else if (path.indexOf('/api/status') === 0) proxyPath = '/api/ytm/status' + path.slice('/api/status'.length);
+  const sep = proxyPath.indexOf('?') >= 0 ? '&' : '?';
+  const reqUrl = proxyPath + sep + 'server=' + encodeURIComponent(base);
+  const timeoutMs = (opts && opts.timeoutMs) || 18000;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res, text;
   try {
-    res = await fetch(base + path, { signal: ctrl.signal, cache: 'no-store', headers: { 'Accept': 'application/json' } });
+    res = await fetch(reqUrl, { signal: ctrl.signal, cache: 'no-store', headers: { 'Accept': 'application/json' } });
     text = await res.text();
   } catch (e) {
     if (e && e.name === 'AbortError') throw new Error('YTMusicServer phản hồi quá lâu. Thử lại.');
-    throw new Error('Không kết nối được YTMusicServer (' + base + '). Kiểm tra máy chủ, Wi‑Fi hoặc URL máy chủ.');
+    throw new Error('Không kết nối được ESP32 / YTMusicServer (' + base + '). Kiểm tra kết nối Wi‑Fi.');
   } finally { clearTimeout(timer); }
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (_) {}
@@ -3543,7 +3618,17 @@ async function saveYtmServer() {
     if (state.lastState) state.lastState.ytmServer = v;
     ytmCancelQueue();
     state.ytm.items = []; state.ytm.loaded = false; state.ytm.activeId = ''; state.ytm.page = 0; state.ytm.hasMore = false;
-    toast('Đã kết nối máy chủ nhạc.');
+    ytmSetStatus('loading', 'Đang kiểm tra kết nối YTMusicServer…');
+    try {
+      const st = await ytmApi('/api/status', { timeoutMs: 8500 });
+      if (state.lastState && st && st.activeBase) state.lastState.ytmActive = st.activeBase;
+      toast('Đã kết nối máy chủ nhạc.');
+    } catch (ce) {
+      const msg = (ce && ce.message) || 'Không kết nối được máy chủ nhạc.';
+      ytmSetStatus('error', msg);
+      toast(msg, 4500);
+      return;
+    }
     if (state.ytm.query) ytmRun('search', state.ytm.query, 0, false);
     else ytmLoadFeed(state.ytm.tab || 'trending');
   } catch (e) {

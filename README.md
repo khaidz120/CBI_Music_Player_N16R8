@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.4.1) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.4.2) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -30,6 +30,20 @@ kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
 - **Sửa lỗi boot loop `SPI bus already initialized` trên ESP32-S3:**
   - Đổi `FSPI` → `SPI2_HOST` (`1`) khi khởi tạo `Arduino_ESP32SPIDMA` trong `src/main.cpp` (trên ESP32-S3 Arduino core 3.x, `FSPI = 0` trùng `SPI1_HOST` của flash nội, gây `ESP_ERR_INVALID_STATE`).
 - Nâng phiên bản firmware lên `1.4.1`.
+
+## Thay đổi từ v1.4.1 lên v1.4.2
+
+- **Sửa lỗi thẻ SD hiển thị/tải rất lâu và rớt kết nối Web UI khi quét lại:**
+  - Thay các lần quét toàn bộ thẻ đồng bộ (`scanTracks`, `sdStatsWalk`, `sdSavedWalk`, `sdCollectFoldersRec`, duyệt tệp tạm) bằng một chỉ mục SD quét nền tăng dần (`SdIndexCache`, `processSdIndexScan()`) chạy trong `loop()`, mỗi lát khoảng 3000 µs dưới `sdLock`; chỉ mục dùng chung cho thư viện phát, thống kê dung lượng, **Nhạc đã lưu**, cây thư mục đích và danh sách tệp tạm.
+  - Chỉ mục cũ vẫn phục vụ trong lúc quét; thao tác ghi/xóa/đổi tên/sao chép/upload/lưu tải/xóa tệp tạm đánh dấu chỉ mục bẩn kèm số thế hệ (`std::atomic`), hủy an toàn lượt quét cũ và quét lại từ đầu. Khi job tải/lưu đang chạy (`downloadBusy`) hoặc thẻ bị ngắt/gắn lại, lượt quét nhả khóa và hoãn lại.
+  - `/api/sd/storage`, `/api/saved`, `/api/sd/folders` trả thêm `scanning`, `valid`, `truncated`; `POST /api/sd/rescan` trả `202` và xếp hàng; `POST /api/sd/clean_temp` trả `202` kèm `pending: true` khi chỉ mục chưa sẵn sàng.
+  - Giảm ngân sách dò chi tiết trong `/api/sd/list` xuống khoảng 180 ms và tối đa 60 mục con/thư mục; bỏ phụ thuộc `libVer` để không quét lại thẻ ngoài ý muốn.
+- **Sửa lỗi chức năng quản lý tệp trong Web UI không hoạt động:**
+  - `openActionSheet()` dùng `dialogState.busy` khi `dialogState` có thể là `null`, ném `TypeError` trước khi gọi `onClick` của hành động (di chuyển, sao chép, xóa, đổi tên…). Thay bằng cờ riêng `actionSheetBusy`.
+  - `cleanMgrTemp()` nhận đúng tham số `ctx` của hộp thoại; các danh sách tự làm mới khi quét nền xong, hộp chọn thư mục chờ chỉ mục sẵn sàng (`fetchSdFolders`), trạng thái quét hiển thị trên thẻ dung lượng và các drawer.
+  - Đồng bộ lại nguồn Web UI rời dùng bước assemble `src/web_ui.h` (khớp hoàn toàn).
+- **Tài liệu & phiên bản:** cập nhật `README.md` cho cơ chế chỉ mục SD nền; nâng `firmwareVersion` lên `1.4.2`.
+- **Tài nguyên build v1.4.2:** Flash `59,4 %` (3.114.846 / 5.242.880 B), RAM tĩnh `28,8 %` (94.288 / 327.680 B).
 
 ## Thay đổi từ v1.3.0 lên v1.4.0
 
@@ -550,10 +564,10 @@ vực tối ưu cho cảm ứng:
   / Lỗi` và tự động làm mới thư viện SD, danh sách thư mục và badge nhạc đã lưu
   sau khi lưu.
 - **Nhạc đã lưu (Saved music)**: biểu tượng SD+notes (có badge số lượng tùy
-  chọn) mở drawer trượt vào mà không làm gián đoạn phát nhạc. Nó quét thẻ SD
-  tìm âm thanh firmware hỗ trợ (`.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`), hiển
-  thị thư mục/dung lượng và badge `.lrc`, có tìm kiếm theo tên tệp và chip lọc
-  thư mục. Bấm vào sẽ phát ngay (`/api/sd/play`); menu `⋮` từng mục có Phát
+  chọn) mở drawer trượt vào mà không làm gián đoạn phát nhạc. Nó dùng chỉ mục
+  SD quét nền tìm âm thanh firmware hỗ trợ (`.mp3`, `.wav`, `.flac`, `.m4a`,
+  `.ogg`), hiển thị thư mục/dung lượng và badge `.lrc`, có tìm kiếm theo tên tệp
+  và chip lọc thư mục. Bấm vào sẽ phát ngay (`/api/sd/play`); menu `⋮` từng mục có Phát
   ngay, xem trước `.lrc`, mở thư mục trong **Quản lý SD**, và Xóa (có checkbox
   xóa `.lrc` khớp tên). Trạng thái rỗng có nút `Gắn lại SD`. Firmware không có
   hàng đợi phát, nên cố ý bỏ các hành động liên quan hàng đợi.
@@ -575,7 +589,31 @@ vực tối ưu cho cảm ứng:
   mục, tải tệp từ điện thoại lên (multipart streaming nhiều tệp trực tiếp vào
   SD qua callback upload của WebServer → `.part` → đổi tên, không đệm toàn bộ
   tệp; tiến trình phần trăm từng tệp và Hủy), dọn tệp tạm (`.part`/`.tmp`),
-  quét lại thư viện.
+  quét lại thư viện. Trạng thái quét hiển thị trên thẻ dung lượng
+  (`Đang quét…` / `Đang cập nhật…`) và các danh sách tự làm mới khi quét xong.
+
+### Chỉ mục SD quét nền
+
+Thay vì quét toàn bộ thẻ đồng bộ trong một lần gọi HTTP (trước đây có thể giữ
+`sdLock` rất lâu và làm rớt kết nối Web UI), firmware dùng một chỉ mục SD dùng
+chung trong `src/main.cpp` (`SdIndexCache`, `processSdIndexScan()`):
+
+- Mỗi vòng `loop()` chỉ xử lý một lát khoảng `3000 µs` dưới `sdLock`, mở/đóng
+  từng thư mục an toàn và không giữ khóa khi trả về; dừng ngay nếu có job tải/lưu
+  (`downloadBusy`) hoặc thẻ bị ngắt/gắn lại.
+- Một lượt quét xây dựng đồng thời thư viện phát nhạc (`tracks[]`, tối đa 200
+  bài, độ sâu 3), thống kê thẻ (tối đa 2000 mục, độ sâu 7), danh sách **Nhạc đã
+  lưu** (tối đa 300 bài, độ sâu 6), cây thư mục cho hộp chọn đích (tối đa 219
+  thư mục) và danh sách tệp tạm (tối đa 400 đường dẫn).
+- Mọi thao tác ghi/đổi tên/xóa/sao chép/upload/lưu tải/xóa tệp tạm đều đánh dấu
+  chỉ mục “bẩn” và sinh số thế hệ mới (`invalidateSdStorageCache()`). Nếu lượt
+  quét đang chạy bị cũ giữa chừng, nó hủy an toàn rồi quét lại từ đầu; chỉ mục
+  cũ vẫn được phục vụ cho tới khi lượt mới hoàn tất.
+- `/api/sd/storage`, `/api/saved`, `/api/sd/folders` trả thêm `scanning`/`valid`/
+  `truncated` (riêng storage vẫn có `libraryScanning` để tương thích UI). UI tự
+  thăm dò lại khi `scanning` còn bật. `POST /api/sd/rescan` trả `202` và xếp
+  hàng quét lại; `POST /api/sd/clean_temp` trả `202` kèm `pending: true` nếu chỉ
+  mục chưa sẵn sàng.
 
 ### API HTTP mới (`src/main.cpp`)
 
@@ -618,9 +656,14 @@ vực tối ưu cho cảm ứng:
 - Upload/sao chép ghi qua `.part` và đổi tên khi hoàn tất; bản sao kiểm tra dung
   lượng trống và giữ ít nhất 64 KB dự phòng. Xóa/dọn cần xác nhận; tệp tạm chỉ
   giới hạn `.part`/`.tmp`.
-- Kết quả nhạc đã lưu bị giới hạn (300 bài / 2000 mục đã duyệt / độ sâu 6); liệt
-  kê SD duyệt một thư mục mỗi trang; thống kê dung lượng duyệt tối đa 2000 mục /
-  độ sâu 7. Xem trước chỉ hỗ trợ `.lrc`/`.txt` dưới 64 KB.
+- Chỉ mục SD quét nền có giới hạn: thống kê tối đa 2000 mục / độ sâu 7; thư viện
+  phát tối đa 200 bài / độ sâu 3; nhạc đã lưu tối đa 300 bài / độ sâu 6; cây
+  thư mục tối đa 219 mục; danh sách tệp tạm tối đa 400 đường dẫn. Khi vượt giới
+  hạn, cờ `truncated` được bật và UI hiển thị `Quét nhanh (giới hạn)`. Liệt kê
+  SD (`/api/sd/list`) đọc trực tiếp một thư mục mỗi trang và chỉ dò chi tiết
+  `.lrc`/số mục con cho trang trả về trong ngân sách khoảng 180 ms. Dọn tệp tạm
+  chỉ xóa các đường dẫn `.part`/`.tmp` đã ghi nhận trong chỉ mục. Xem trước chỉ
+  hỗ trợ `.lrc`/`.txt` dưới 64 KB.
 - Toàn bộ tài nguyên UI đều inline và thân thiện offline: không CDN, font ngoài,
   JS hay CSS ngoài. Trang được lưu dưới dạng chuỗi raw PROGMEM và phục vụ bằng
   `send_P`.
@@ -647,9 +690,12 @@ khi tác vụ bất đồng bộ gửi lệnh phát qua `playbackQueue`. Mở nh
 đồng thời (stream + worker lời + worker web) làm tăng áp lực DRAM nội bộ, nên
 chỉ cho phép một lần tải SD tại một thời điểm (`downloadBusy`).
 
-Upload, tải xuống và quét lại SD đều dừng phát local trước khi truy cập thẻ.
-Không ghi/quét lại SD trong khi một bài local đang mở. Phát radio stream qua
-Wi-Fi và không bị ảnh hưởng bởi thao tác SD local.
+Upload, tải xuống và quét lại thủ công đều dừng phát local trước khi truy cập
+thẻ; ghi/sao chép/xóa/đổi tên cũng dừng phát local để an toàn. Chỉ mục SD nền
+không dừng phát: nó nhường `sdLock` sau từng lát ngắn và hoãn lại trong lúc job
+tải/lưu đang giữ `downloadBusy`. Lượt quét lại thủ công (`POST /api/sd/rescan`)
+xếp hàng và chạy trong `loop()` thay vì chặn HTTP. Phát radio stream qua Wi-Fi
+không bị ảnh hưởng bởi thao tác SD local.
 
 ## bảo mật
 
