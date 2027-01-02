@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.5.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.5.1) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -18,6 +18,16 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
+
+## Thay đổi từ v1.5.0 lên v1.5.1
+
+- **Sửa lỗi nhạc YTMusic bị ngắt rồi phát lại sau ~10 phút (Remix / Thịnh hành):**
+  - **YTMusicServer v1.4.4:** stream từ cache MP3 trả `Connection: close`, đóng kết nối sau khi hết file và **pacing theo bitrate** (burst đầu 48 KB rồi ~1x realtime cho User-Agent VLC/ESP32) để không làm đầy socket buffer của ESP32 gây zero-window/timeout. Chỉ ghi cache khi tiến trình `ffmpeg` kết thúc thành công (`returncode == 0`) và chưa bị hủy; ghi log `cached stopped` khi client ngắt giữa chừng.
+  - **Firmware v1.5.1:** stream live không có `Content-Length` (close-delimited) không sinh `evt_eof` nên thư viện audio tự reconnect sau 10 giây và phát lại từ đầu. Firmware tự phát hiện gần hết bài (còn ≤6 giây và không tiến triển 4 giây) để chuyển bài kế tiếp; watchdog stream treo giảm còn **6 giây** sau khi đã phát (trước mốc reconnect 10 giây của thư viện), chờ khởi tạo ban đầu 30 giây để không cắt ngang lúc resolve/fallback 403.
+- **Tài nguyên build v1.5.1:** Flash `59,6 %` (3.123.424 / 5.242.880 B), RAM tĩnh `~28,8 %` (94.312 / 327.680 B).
+- Nâng `firmwareVersion` lên `1.5.1`; `ytmusicserver` lên `1.4.4`.
+
+(Release v1.5.1: fix YTMusic stream stops and replay after ~10 minutes, pace cached MP3 stream, detect natural end for close-delimited streams)
 
 ## Thay đổi từ v1.4.4 lên v1.5.0
 

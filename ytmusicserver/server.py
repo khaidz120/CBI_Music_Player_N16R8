@@ -60,7 +60,7 @@ class _TimeoutSession(requests.Session if requests else object):
         kwargs["timeout"] = (7, 12)
         return super().request(method, url, **kwargs)
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 DEFAULT_UDP_PORT = int(os.environ.get("UDP_PORT", "8766"))
@@ -1138,26 +1138,47 @@ class Handler(BaseHTTPRequestHandler):
             partial = True
             end = size - 1 if end < start else end
         length = max(0, end - start + 1)
+        ua = self.headers.get("User-Agent", "")
+        paced = ("VLC" in ua) or ("ESP32" in ua)
         self.send_response(206 if partial else 200)
         self.send_header("Content-Type", "audio/mpeg")
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self._cors()
         self._resp_started = True
+        self.close_connection = True
         self.end_headers()
         log("stream", vid, f"cached {start}-{end}/{size} (t={t:.0f}s)")
         remaining = length
-        with open(path, "rb") as f:
-            f.seek(start)
-            while remaining > 0:
-                chunk = f.read(min(16384, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        sent = 0
+        # ESP32-AudioI2S asks for Connection: keep-alive and reads only as fast
+        # as its small audio buffer drains. Sending a whole 3-6 MB cached file
+        # as fast as TCP allows fills the kernel/socket buffers and leaves the
+        # ESP in long zero-window stalls. Pace to the MP3 bitrate with a short
+        # initial burst so playback stays fed without backing up the socket.
+        rate = max(32, int(br or DEFAULT_BITRATE)) * 1000.0 / 8.0
+        started = time.monotonic()
+        burst = 49152
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                while remaining > 0:
+                    chunk = f.read(min(8192, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                    remaining -= len(chunk)
+                    if paced and sent > burst:
+                        delay = started + (sent / rate) - time.monotonic()
+                        if delay > 0:
+                            time.sleep(min(delay, 0.5))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            log("stream", vid, f"cached stopped ({sent // 1024} KB)")
         return True
 
     def _read_proc_chunk(self, proc, size, cancel_event):
@@ -1289,7 +1310,15 @@ class Handler(BaseHTTPRequestHandler):
                 if cache_file:
                     cache_file.close()
                     cache_file = None
-                    if cache_tmp and sent > 0 and not cancel_event.is_set() and not os.path.exists(cache_path):
+                    proc_ok = False
+                    if proc is not None:
+                        try:
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+                        proc_ok = (proc.returncode == 0)
+                    if (cache_tmp and sent > 0 and proc_ok and
+                            not cancel_event.is_set() and not os.path.exists(cache_path)):
                         try:
                             os.replace(cache_tmp, cache_path)
                             cache_done = True

@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.5.0";
+constexpr char firmwareVersion[] = "1.5.1";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -2863,25 +2863,7 @@ void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &baseIn,
   dirty = true;
 }
 
-void ytmHandleTrackEnded() {
-  if (!ytmPlayingFromList || !ytMusicMode) { stopTrack(); dirty = true; return; }
-  uint32_t dur = ytmPlayingTrack.dur;
-  uint32_t pos = audio.getAudioCurrentTime();
-  uint32_t wall = totalPausedMs < millis() - trackStartedAt
-                  ? (millis() - trackStartedAt - totalPausedMs) / 1000 : 0;
-  uint32_t attempt = pos > 0 ? pos : wall;
-  uint32_t played = ytmPlaybackStartSec + attempt;
-  bool premature = dur > 25 && played + 15 < dur;
-  if (premature && ytmPlayRetries < 4) {
-    // Stream stopped around the middle: resume from the last played position.
-    ++ytmPlayRetries;
-    uint32_t resumeSec = played > 3 ? played - 2 : 0;
-    YtmTrack t = ytmPlayingTrack;
-    uint16_t idx = ytmPlayingIndex;
-    String base = ytmPlayingBase;
-    playYtmTrack(t, idx, base, true, resumeSec);
-    return;
-  }
+void ytmAdvanceFromCurrent() {
   ytmPlayRetries = 0;
   uint16_t nextIdx = (uint16_t)(ytmPlayingIndex + 1);
   YtmTrack nextTrack;
@@ -2902,6 +2884,28 @@ void ytmHandleTrackEnded() {
   dirty = true;
 }
 
+void ytmHandleTrackEnded() {
+  if (!ytmPlayingFromList || !ytMusicMode) { stopTrack(); dirty = true; return; }
+  uint32_t dur = ytmPlayingTrack.dur;
+  uint32_t pos = audio.getAudioCurrentTime();
+  uint32_t wall = totalPausedMs < millis() - trackStartedAt
+                  ? (millis() - trackStartedAt - totalPausedMs) / 1000 : 0;
+  uint32_t attempt = pos > 0 ? pos : wall;
+  uint32_t played = ytmPlaybackStartSec + attempt;
+  bool premature = dur > 25 && played + 15 < dur;
+  if (premature && ytmPlayRetries < 4) {
+    // Stream stopped around the middle: resume from the last played position.
+    ++ytmPlayRetries;
+    uint32_t resumeSec = played > 3 ? played - 2 : 0;
+    YtmTrack t = ytmPlayingTrack;
+    uint16_t idx = ytmPlayingIndex;
+    String base = ytmPlayingBase;
+    playYtmTrack(t, idx, base, true, resumeSec);
+    return;
+  }
+  ytmAdvanceFromCurrent();
+}
+
 void monitorYtmPlayback(uint32_t nowMs) {
   if (hasPendingPlayback()) { ytmMonLastAt = nowMs; return; }
   if (!isPlaying || !radioMode || !ytMusicMode || !ytmPlayingFromList || ytmPlayingTrack.dur == 0) {
@@ -2910,11 +2914,8 @@ void monitorYtmPlayback(uint32_t nowMs) {
   if (paused) { ytmMonLastAt = nowMs; return; }
   uint32_t dur = ytmPlayingTrack.dur;
   uint32_t cur = ytmPlaybackStartSec + audio.getAudioCurrentTime();
-  if (cur > ytmMonLastSec + 1) {
-    ytmMonLastSec = cur;
-    ytmMonLastAt = nowMs;
-  } else if (ytmMonLastSec > 5 && cur + 5 < ytmMonLastSec && dur > 25 &&
-             ytmPlayRetries < 4) {
+  if (ytmMonLastSec > 5 && cur + 5 < ytmMonLastSec && dur > 25 &&
+      ytmPlayRetries < 4) {
     // The audio library reconnected to the original URL and restarted at t=0.
     // Re-issue the stream at the last known position instead of replaying from 0.
     ++ytmPlayRetries;
@@ -2925,9 +2926,25 @@ void monitorYtmPlayback(uint32_t nowMs) {
     playYtmTrack(t, idx, base, true, resumeSec);
     return;
   }
-  if (ytmMonLastSec + 8 < dur && (uint32_t)(nowMs - ytmMonLastAt) >= 15000UL &&
-      ytmPlayRetries < 4) {
-    // Stalled stream (connection silently dropped): resume from the last position.
+  if (cur > ytmMonLastSec) {
+    ytmMonLastSec = cur;
+    ytmMonLastAt = nowMs;
+    return;
+  }
+  uint32_t stalledMs = nowMs - ytmMonLastAt;
+  bool started = ytmMonLastSec > ytmPlaybackStartSec;
+  // Live /stream responses are close-delimited (no Content-Length), so the
+  // audio library never raises evt_eof for them. At the end of the track it
+  // goes silent and reconnects after 10 s, replaying from the start. Detect
+  // the natural end here and advance to the next queue item instead.
+  if (started && ytmMonLastSec + 6 >= dur && stalledMs >= 4000UL) {
+    ytmAdvanceFromCurrent();
+    return;
+  }
+  if (ytmPlayRetries < 4 &&
+      ((started && stalledMs >= 6000UL) || (!started && stalledMs >= 30000UL))) {
+    // Stalled stream (connection silently dropped): resume from the last
+    // position before Audio::streamDetection() reconnects at t=0.
     ++ytmPlayRetries;
     uint32_t resumeSec = ytmMonLastSec > 3 ? ytmMonLastSec - 1 : ytmPlaybackStartSec;
     YtmTrack t = ytmPlayingTrack;
