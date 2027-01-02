@@ -1,6 +1,6 @@
 # Music ESP32-S3 — Music Player N16R8
 
-Ghi chú firmware/thiết kế (v1.4.4) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
+Ghi chú firmware/thiết kế (v1.5.0) cho máy nghe nhạc ESP32-S3 N16R8 với màn hình
 ST7789 1.9 inch, PCM5102A, microSD và 5 nút bấm vật lý. Khởi động vào **Watchface**
 (mặt đồng hồ); từ đó `UP`/giữ `MENU` mở **Quick Shade**, `DOWN` mở **Thông báo**
 iPhone, `RIGHT` mở Now Playing khi đang phát và `SELECT` mở **Home** gồm năm mục:
@@ -18,6 +18,21 @@ Mã nguồn server YouTube Music chạy trên Termux/LAN/Cloudflare Tunnel nằm
 [`ytmusicserver/`](ytmusicserver/) và được đóng gói cùng firmware trong repo này.
 Xem hướng dẫn cài đặt, API phân trang/tìm kiếm theo danh mục, Web UI và cách
 kết nối ESP32-S3 tại [`ytmusicserver/README.md`](ytmusicserver/README.md).
+
+## Thay đổi từ v1.4.4 lên v1.5.0
+
+- **Khắc phục lỗi mất kết nối và tràn bộ nhớ khi đổi bài liên tục:**
+  - Firmware áp dụng cơ chế Latest-Wins Coalescing kết hợp độ trễ xác nhận `220 ms` cho hàng đợi phát (`playbackQueue`), gom nhóm các thao tác chọn/chuyển bài nhanh thay vì dồn hàng loạt lệnh `stopSong()` / `connecttohost()` làm nghẽn vòng lặp chính.
+  - Sửa logic dừng bài (`stopTrack()`), tránh xóa nhầm lệnh phát mới đang chờ xử lý; khi bài cũ kết thúc không tự chuyển bài ghi đè lựa chọn mới; tự động hủy các tác vụ nền cũ (lời bài hát, ảnh bìa, danh sách YTM) qua token định danh.
+  - Bổ sung thông tin giám sát RAM tự do (Heap & PSRAM) vào `/api/state` và hiển thị trực tiếp trên Web UI.
+- **Tối ưu hóa YTMusicServer (v1.4.3):**
+  - Quản lý luồng theo Client IP (`_active_streams`): khi có yêu cầu `/stream` mới từ cùng một IP, tiến trình stream hoặc ffmpeg cũ sẽ tự động được hủy bỏ ngay lập tức, ngăn chặn tích tụ thread ngầm trên Termux.
+  - Gửi HTTP header sớm ngay khi bắt đầu xử lý `/stream` (trước khi chờ resolve/ffmpeg chunk đầu tiên), giúp ESP32-S3 không bị timeout ở `readHeader()`.
+  - Tự động dọn dẹp các tệp tạm `.part` mồ côi cũ hơn 15 phút khi khởi động và trong chu kỳ dọn cache; giới hạn cache MP3 tối đa ở mức 128 MB.
+- **Tài nguyên build v1.5.0:** Flash `59,6 %` (3.122.874 / 5.242.880 B), RAM tĩnh `28,8 %` (94.312 / 327.680 B).
+- Nâng `firmwareVersion` lên `1.5.0`; `ytmusicserver` lên `1.4.3`.
+
+(Release v1.5.0: fix continuous track switching connection loss & memory leaks, optimize server stream cancel & cache)
 
 ## Thay đổi từ v1.4.3 lên v1.4.4
 

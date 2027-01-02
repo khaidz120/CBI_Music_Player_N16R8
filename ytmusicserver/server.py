@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -59,7 +60,7 @@ class _TimeoutSession(requests.Session if requests else object):
         kwargs["timeout"] = (7, 12)
         return super().request(method, url, **kwargs)
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 DEFAULT_UDP_PORT = int(os.environ.get("UDP_PORT", "8766"))
@@ -97,8 +98,11 @@ TRYCF_RE = re.compile(r"https://(?!api\.|www\.)[a-z0-9-]+\.trycloudflare\.com", 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INFO_FILE = os.path.join(BASE_DIR, "server_info.txt")
 MP3_CACHE_DIR = os.path.join(tempfile.gettempdir(), "ytmusicserver_mp3_cache")
-MAX_MP3_CACHE_BYTES = 256 * 1024 * 1024
+MAX_MP3_CACHE_BYTES = 128 * 1024 * 1024
+MP3_PART_MAX_AGE = 15 * 60  # orphaned .part files older than this are removed
 _download_lock = threading.Lock()
+_stream_lock = threading.Lock()
+_active_streams = {}  # client IP -> cancel event for its newest /stream request
 
 FFMPEG = h.find_ffmpeg()
 CLOUDFLARED = h.find_cloudflared()
@@ -466,10 +470,14 @@ def start_ffmpeg_mp3(url, hdr, start_sec=0.0, bitrate=DEFAULT_BITRATE):
     ]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
     errs = []
-    threading.Thread(
-        target=lambda: errs.extend(p.stderr.read().decode("utf-8", "replace").splitlines()[-3:]),
-        daemon=True,
-    ).start()
+
+    def _read_stderr():
+        try:
+            errs.extend(p.stderr.read().decode("utf-8", "replace").splitlines()[-3:])
+        except Exception:
+            pass
+
+    threading.Thread(target=_read_stderr, daemon=True).start()
     return p, errs
 
 
@@ -797,18 +805,57 @@ def mp3_offset_for_time(path, t, br=128):
             return 0
 
 
-def mp3_cache_cleanup(keep_path=None):
+def _stop_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def _begin_stream(client_ip):
+    ev = threading.Event()
+    with _stream_lock:
+        old = _active_streams.get(client_ip)
+        if old is not None:
+            old.set()
+        _active_streams[client_ip] = ev
+    return ev
+
+
+def _end_stream(client_ip, ev):
+    with _stream_lock:
+        if _active_streams.get(client_ip) is ev:
+            _active_streams.pop(client_ip, None)
+
+
+def mp3_cache_cleanup(keep_path=None, cleanup_parts=False):
+    """Cap the MP3 cache and remove orphaned temporary .part files."""
+    now = time.time()
     try:
         entries = []
         total = 0
         for e in os.scandir(MP3_CACHE_DIR):
-            if not e.is_file() or not e.name.endswith(".mp3"):
+            if not e.is_file():
                 continue
             try:
                 st = e.stat()
             except OSError:
                 continue
-            if keep_path and e.path == keep_path:
+            if e.name.endswith(".part"):
+                if cleanup_parts or (now - st.st_mtime) >= MP3_PART_MAX_AGE:
+                    try:
+                        os.remove(e.path)
+                    except OSError:
+                        pass
+                continue
+            if not e.name.endswith(".mp3"):
                 continue
             entries.append((st.st_mtime, st.st_size, e.path))
             total += st.st_size
@@ -818,6 +865,8 @@ def mp3_cache_cleanup(keep_path=None):
         for _mt, size, path in entries:
             if total <= MAX_MP3_CACHE_BYTES:
                 break
+            if keep_path and path == keep_path:
+                continue
             try:
                 os.remove(path)
                 total -= size
@@ -909,6 +958,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/" or p == "/index.html":
                 self.send_body(200, "text/html; charset=utf-8", WEB_UI_HTML.encode("utf-8"))
             elif p == "/api/status":
+                with _stream_lock:
+                    active_streams = len(_active_streams)
                 self.send_json({
                     "ok": True,
                     "version": VERSION,
@@ -925,6 +976,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cloudflared": bool(CLOUDFLARED),
                     "uptimeSec": int(time.time() - _state["started_at"]),
                     "cacheEntries": len(_cache),
+                    "activeStreams": active_streams,
                 })
             elif p == "/api/feed":
                 tab = q.get("tab", ["trending"])[0].lower()
@@ -1108,6 +1160,30 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
         return True
 
+    def _read_proc_chunk(self, proc, size, cancel_event):
+        if proc is None or proc.stdout is None:
+            return b""
+        try:
+            fd = proc.stdout.fileno()
+        except (OSError, ValueError):
+            return proc.stdout.read(size)
+        while not cancel_event.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.5)
+            except (OSError, ValueError):
+                return b""
+            if ready:
+                try:
+                    return proc.stdout.read(size)
+                except (OSError, ValueError):
+                    return b""
+            if proc.poll() is not None:
+                try:
+                    return proc.stdout.read(size)
+                except (OSError, ValueError):
+                    return b""
+        return b""
+
     def stream_mp3(self, vid, t, br):
         cache_path = mp3_cache_path(vid, br)
         if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
@@ -1115,94 +1191,118 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if not FFMPEG:
             raise RuntimeError("ffmpeg not found. Run: pkg install ffmpeg")
-        skip = set()
-        fails = {}
+        client_ip = self.client_address[0] if self.client_address else ""
+        cancel_event = _begin_stream(client_ip)
         proc = None
         first = b""
-        last_err = "no client worked"
-        for _attempt in range(max(1, len(CLIENTS) + 2)):
-            url, hdr, dur, key, client = resolve_audio_with_fallback(vid, skip)
-            tt = max(0.0, min(t, max(0.0, dur - 1))) if dur > 0 else t
-            log("stream", vid, f"from {tt:.0f}s @ {br}k ({client or 'default'})")
-            proc, errs = start_ffmpeg_mp3(url, hdr, tt, br)
-            first = proc.stdout.read(4096)
-            if first:
-                break
-            proc.kill()
-            proc.wait()
-            fails[key] = fails.get(key, 0) + 1
-            if fails[key] >= 2:
-                skip.add(key)
-            with _cache_lock:
-                _cache.pop(key, None)
-            last_err = " | ".join(errs)[:200]
-            log("stream retry", vid, f"({client or 'default'})", last_err)
-            time.sleep(0.3)
-        if not first:
-            raise RuntimeError("ffmpeg produced no audio: " + last_err)
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self._cors()
-        self._resp_started = True
-        self.end_headers()
-        self.close_connection = True
-        sent = len(first)
+        sent = 0
         cache_tmp = None
         cache_file = None
         cache_done = False
-        if t <= 0:
-            try:
-                os.makedirs(MP3_CACHE_DIR, exist_ok=True)
-                fd, cache_tmp = tempfile.mkstemp(prefix="ytm_stream_", suffix=".part", dir=MP3_CACHE_DIR)
-                os.close(fd)
-                cache_file = open(cache_tmp, "wb")
-            except OSError:
-                cache_tmp = None
-                cache_file = None
         try:
-            self.wfile.write(first)
-            if cache_file:
-                cache_file.write(first)
-            while True:
-                chunk = proc.stdout.read(8192)
-                if not chunk:
+            # Send headers before the cache-miss work (yt-dlp resolve + ffmpeg
+            # first chunk). ESP32 Audio::loop() otherwise blocks in readHeader()
+            # for seconds and its single-threaded web UI looks disconnected.
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._cors()
+            self._resp_started = True
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+
+            skip = set()
+            fails = {}
+            last_err = "no client worked"
+            for _attempt in range(max(1, len(CLIENTS) + 2)):
+                if cancel_event.is_set():
+                    log("stream", vid, "superseded before resolve")
+                    return
+                url, hdr, dur, key, client = resolve_audio_with_fallback(vid, skip)
+                if cancel_event.is_set():
+                    log("stream", vid, "superseded after resolve")
+                    return
+                tt = max(0.0, min(t, max(0.0, dur - 1))) if dur > 0 else t
+                log("stream", vid, f"from {tt:.0f}s @ {br}k ({client or 'default'})")
+                proc, errs = start_ffmpeg_mp3(url, hdr, tt, br)
+                first = self._read_proc_chunk(proc, 4096, cancel_event)
+                if cancel_event.is_set():
+                    log("stream", vid, "superseded while starting")
+                    return
+                if first:
                     break
-                self.wfile.write(chunk)
-                sent += len(chunk)
+                _stop_proc(proc)
+                proc = None
+                fails[key] = fails.get(key, 0) + 1
+                if fails[key] >= 2:
+                    skip.add(key)
+                with _cache_lock:
+                    _cache.pop(key, None)
+                last_err = " | ".join(errs)[:200]
+                log("stream retry", vid, f"({client or 'default'})", last_err)
+                time.sleep(0.3)
+            if not first:
+                log("stream", vid, "failed:", last_err)
+                return
+            sent = len(first)
+            if t <= 0:
+                try:
+                    os.makedirs(MP3_CACHE_DIR, exist_ok=True)
+                    fd, cache_tmp = tempfile.mkstemp(prefix="ytm_stream_", suffix=".part", dir=MP3_CACHE_DIR)
+                    os.close(fd)
+                    cache_file = open(cache_tmp, "wb")
+                except OSError:
+                    cache_tmp = None
+                    cache_file = None
+            try:
+                self.wfile.write(first)
                 if cache_file:
-                    if sent > MAX_DOWNLOAD_BYTES:
+                    cache_file.write(first)
+                while True:
+                    chunk = self._read_proc_chunk(proc, 8192, cancel_event)
+                    if cancel_event.is_set():
+                        log("stream", vid, f"superseded after {sent // 1024} KB")
+                        break
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                    if cache_file:
+                        if sent > MAX_DOWNLOAD_BYTES:
+                            try:
+                                cache_file.close()
+                            except OSError:
+                                pass
+                            cache_file = None
+                            try:
+                                os.remove(cache_tmp)
+                            except OSError:
+                                pass
+                            cache_tmp = None
+                        else:
+                            cache_file.write(chunk)
+                if cache_file:
+                    cache_file.close()
+                    cache_file = None
+                    if cache_tmp and sent > 0 and not cancel_event.is_set() and not os.path.exists(cache_path):
                         try:
-                            cache_file.close()
+                            os.replace(cache_tmp, cache_path)
+                            cache_done = True
+                            cache_tmp = None
+                            mp3_cache_cleanup(keep_path=cache_path)
+                            log("stream", vid, f"cached after live stream ({sent // 1024} KB)")
                         except OSError:
                             pass
-                        cache_file = None
-                        try:
-                            os.remove(cache_tmp)
-                        except OSError:
-                            pass
-                        cache_tmp = None
-                    else:
-                        cache_file.write(chunk)
-            if cache_file:
-                cache_file.close()
-                cache_file = None
-                if cache_tmp and sent > 0 and not os.path.exists(cache_path):
-                    try:
-                        os.replace(cache_tmp, cache_path)
-                        cache_done = True
-                        cache_tmp = None
-                        mp3_cache_cleanup(keep_path=cache_path)
-                        log("stream", vid, f"cached after live stream ({sent // 1024} KB)")
-                    except OSError:
-                        pass
-            log("stream", vid, f"ended ({sent // 1024} KB)")
-        except OSError:
-            log("stream", vid, f"client stopped ({sent // 1024} KB)")
+                log("stream", vid, f"ended ({sent // 1024} KB)")
+            except OSError:
+                log("stream", vid, f"client stopped ({sent // 1024} KB)")
         finally:
-            proc.kill()
-            proc.wait()
+            _stop_proc(proc)
             if cache_file:
                 try:
                     cache_file.close()
@@ -1213,6 +1313,7 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(cache_tmp)
                 except OSError:
                     pass
+            _end_stream(client_ip, cancel_event)
 
     def download_mp3(self, vid, br):
         if not FFMPEG:
@@ -1318,6 +1419,11 @@ def main():
     _state["local_ip"] = h.local_ip()
     _state["all_ips"] = h.all_local_ips()
     write_server_info()
+    try:
+        os.makedirs(MP3_CACHE_DIR, exist_ok=True)
+    except OSError:
+        pass
+    mp3_cache_cleanup(cleanup_parts=True)
 
     threading.Thread(target=udp_responder, args=(args.udp_port, args.port), daemon=True).start()
 

@@ -10,10 +10,11 @@ Mã nguồn được chuyển đổi từ [SmartPhoneMini_Public/YouTubeServer](
 - **Tìm kiếm theo danh mục:** bấm một danh mục (ví dụ `Remix`) sẽ xóa ô tìm kiếm và tải feed của danh mục đó; khi tìm kiếm trong danh mục, server tự ghép thêm hint danh mục (ví dụ `Sơn Tùng` + `remix`) nếu từ khóa chưa có, không ghép lặp.
 - **Phân trang:** hỗ trợ `page`, `limit`, `meta=1` và trả về `hasMore`; Web UI có nút **Trang tiếp theo →** khi còn bài.
 - **Web UI tích hợp sẵn:** tìm kiếm, chọn danh mục, phát nhạc, ảnh bìa, lời bài hát chạy theo thời gian, tự động chuyển bài và tự phát lại khi stream dừng giữa bài.
-- **Phát & tải MP3:** `/stream/<id>.mp3` và `/download/<id>.mp3` dùng chung bộ đệm MP3 đã chuyển mã (`ytmusicserver_mp3_cache`, tối đa 256 MB). Khi file đã có trong bộ đệm, `/stream` trả file tĩnh có `Content-Length`, `Accept-Ranges: bytes`, hỗ trợ `Range` và `?t=<giây>` (trả `206 Partial Content`) để phát tiếp/seek chính xác; nếu chưa có, `/stream` chuyển mã ffmpeg trực tiếp và ghi lại bộ đệm khi stream xong. Trước khi phát/tải sẽ probe URL upstream và tự thử client/URL khác khi googlevideo trả `403`.
+- **Phát & tải MP3:** `/stream/<id>.mp3` và `/download/<id>.mp3` dùng chung bộ đệm MP3 đã chuyển mã (`ytmusicserver_mp3_cache`, tối đa 128 MB). Khi file đã có trong bộ đệm, `/stream` trả file tĩnh có `Content-Length`, `Accept-Ranges: bytes`, hỗ trợ `Range` và `?t=<giây>` (trả `206 Partial Content`) để phát tiếp/seek chính xác; nếu chưa có, `/stream` gửi HTTP header sớm rồi chuyển mã ffmpeg trực tiếp và ghi lại bộ đệm khi stream xong. Mỗi IP chỉ giữ stream mới nhất: yêu cầu `/stream` mới tự hủy stream/ffmpeg cũ để tránh tích tụ tiến trình khi đổi bài liên tục. Trước khi phát/tải sẽ probe URL upstream và tự thử client/URL khác khi googlevideo trả `403`.
 - **Ảnh bìa JPEG vuông:** `/cover/<id>.jpg?size=300` (size 64–1024 px), tương thích `TJpgDec` trên ESP32.
 - **Lời bài hát:** tự động lấy từ **LRCLIB** → **YouTube Music (`ytmusicapi`)** → **Phụ đề YouTube (`yt-dlp`)**; trả `.lrc` đồng bộ hoặc JSON.
 - **Tự động phát tiếp:** Web UI tự chuyển bài khi hết bài; nếu stream kết thúc sớm giữa bài sẽ tải lại bài đó từ đầu (tối đa 2 lần) trước khi chuyển bài.
+- **Dọn tệp tạm:** tự quét và xóa các tệp `.part` mồ côi cũ hơn 15 phút khi khởi động và trong chu kỳ dọn cache MP3.
 - **Tìm server tự động:** UDP discovery cổng `8766`, lưu IP LAN và Cloudflare URL vào `server_info.txt`.
 - **Cloudflare Quick Tunnel:** tự mở link công khai `https://*.trycloudflare.com` mà không cần mở port modem.
 - **Ổn định mạng chậm:** `ytmusicapi` có timeout ngắn và tự fallback sang `yt-dlp`; `yt-dlp` cũng có `socket_timeout`/giới hạn retry. IP LAN được ưu tiên lấy từ `wlan`/`eth` để không bị nhầm IP VPN/tun.
@@ -65,7 +66,7 @@ python3 server.py --host 0.0.0.0 --port 8765 --udp-port 8766
 Khi khởi động, server in và lưu vào `server_info.txt` thông tin dạng:
 
 ```text
-YTMusicServer v1.4.2
+YTMusicServer v1.4.3
 Bind:       0.0.0.0:8765
 Local IP:   192.168.0.5
 All IPs:    192.168.0.5

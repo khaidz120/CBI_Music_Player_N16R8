@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated offline Web UI for CBI Music Player v1.4.4 (inline CSS/JS/SVG, stored in flash PROGMEM).
+// Auto-generated offline Web UI for CBI Music Player v1.5.0 (inline CSS/JS/SVG, stored in flash PROGMEM).
 // Source parts live outside the repo; edit src/web_ui.h via the assembler or directly if needed.
 static const char ADMIN_PAGE_HTML[] PROGMEM = R"adminhtml(<!doctype html>
 <html lang="vi">
@@ -830,7 +830,7 @@ function baseName(p) { p = String(p || ''); const s = p.replace(/\/+$/, ''); con
 function parentPath(p) { p = String(p || '/'); if (p === '/' || !p) return '/'; p = p.replace(/\/+$/, ''); const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.substring(0, i); }
 function extLower(name) { const n = String(name || ''); const i = n.lastIndexOf('.'); return i > 0 ? n.substring(i).toLowerCase() : ''; }
 const state = {
-  view: 'control', pollBusy: false, lastState: null, toastTimer: null,
+  view: 'control', pollBusy: false, pollFails: 0, lastState: null, toastTimer: null,
   libraryVersion: -1, tracks: [], savedSummaryVersion: -1, savedCount: 0,
   wifiScanTimer: null, legacyPollTimer: null,
   saved: { open: false, items: [], folders: [], total: 0, folder: '', q: '', mounted: false, busy: false, loadSeq: 0, searchTimer: null, scanTimer: null, prevFolder: undefined },
@@ -847,7 +847,7 @@ const state = {
     check: null, checkToken: 0, checkTimer: null, filenameTouched: false, locked: false,
     status: null, hideBarTimer: null, submitLock: false, ext: '.mp3', override: null
   },
-  ytm: { items: [], tab: 'trending', query: '', kind: 'feed', arg: 'trending', page: 0, hasMore: false, seq: 0, loaded: false, loading: false, loadingMore: false, activeId: '', queue: { active: false, index: -1, id: '', sawPlaying: false, timer: null } }
+  ytm: { items: [], tab: 'trending', query: '', kind: 'feed', arg: 'trending', page: 0, hasMore: false, seq: 0, playSeq: 0, loaded: false, loading: false, loadingMore: false, activeId: '', queue: { active: false, index: -1, id: '', sawPlaying: false, timer: null } }
 };
 function toast(msg, ms) {
   const el = $('toast');
@@ -1193,7 +1193,10 @@ function renderState(s) {
   const wifi = 'IP ' + (s.ip || '—') + ' · ' + (s.wifiConnected
     ? 'Đã kết nối ' + (s.ssid || 'Wi-Fi') + ' (' + s.rssi + ' dBm)'
     : 'Chưa kết nối Wi-Fi') + (s.ap ? ' · Hotspot ' + (s.apName || 'CBI-Music') : '');
-  $('wifiInfo').textContent = wifi;
+  const memParts = [];
+  if (typeof s.heapFree === 'number') memParts.push('RAM ' + fmtBytes(s.heapFree) + '/' + fmtBytes(s.heapTotal || 0));
+  if (typeof s.psramFree === 'number') memParts.push('PSRAM ' + fmtBytes(s.psramFree) + '/' + fmtBytes(s.psramTotal || 0));
+  $('wifiInfo').textContent = wifi + (memParts.length ? ' · ' + memParts.join(' · ') : '');
 
   const savedArr = Array.isArray(s.saved) ? s.saved : [];
   const sig = JSON.stringify(savedArr);
@@ -1249,11 +1252,14 @@ async function pollState() {
   if (state.pollBusy) return;
   state.pollBusy = true;
   try {
-    const s = await apiGet('/api/state', 10000);
+    const s = await apiGet('/api/state', 12000);
+    state.pollFails = 0;
     state.lastState = s;
     renderState(s);
   } catch (e) {
-    $('status').textContent = 'Mất kết nối thiết bị · đang thử lại…';
+    state.pollFails = (state.pollFails || 0) + 1;
+    // A single slow poll (e.g. while switching tracks) is not a lost connection.
+    if (state.pollFails >= 3) $('status').textContent = 'Mất kết nối thiết bị · đang thử lại…';
   } finally { state.pollBusy = false; }
 }
 async function cmd(action, extra) {
@@ -3682,17 +3688,21 @@ function ytmPlayTrack(index) {
   const lyricUrl = ytmAbs(t.lyricsUrl || ('/lyrics/' + encodeURIComponent(t.id) + '.lrc'));
   const coverUrl = ytmAbs(t.coverUrl || ('/cover/' + encodeURIComponent(t.id) + '.jpg?size=256'));
   if (!/^https?:\/\//i.test(streamUrl)) { toast('Chưa cấu hình máy chủ YTMusicServer.'); return; }
+  const seq = ++state.ytm.playSeq;
+  const prev = state.ytm.queue;
+  if (prev && prev.timer) clearTimeout(prev.timer);
+  // Update the active queue item immediately so rapid clicks replace the
+  // previous selection instead of letting a stale auto-next timer fire.
+  state.ytm.activeId = t.id;
+  state.ytm.queue = { active: true, index: index, id: t.id, sawPlaying: false, timer: null };
+  document.querySelectorAll('.ytm-item').forEach(el => {
+    el.classList.toggle('active', el.getAttribute('data-ytm-index') === String(index));
+  });
   cmd('url', {
     url: streamUrl, name: t.title || 'YouTube Music', artist: t.artist || '',
     saveUrl: downloadUrl, lyricUrl: lyricUrl, coverUrl: coverUrl
   }).then(() => {
-    state.ytm.activeId = t.id;
-    const prev = state.ytm.queue;
-    if (prev && prev.timer) clearTimeout(prev.timer);
-    state.ytm.queue = { active: true, index: index, id: t.id, sawPlaying: false, timer: null };
-    document.querySelectorAll('.ytm-item').forEach(el => {
-      el.classList.toggle('active', el.getAttribute('data-ytm-index') === String(index));
-    });
+    if (seq !== state.ytm.playSeq) return;
     toast('Đang phát: ' + (t.title || 'YouTube Music'));
   }).catch(() => {});
 }
@@ -3704,11 +3714,14 @@ function ytmHandleState(s) {
     if (q.timer) { clearTimeout(q.timer); q.timer = null; }
     return;
   }
-  if (!q.sawPlaying || q.timer) return;
-  q.timer = setTimeout(() => {
-    q.timer = null;
-    ytmQueueAdvance();
-  }, 700);
+  // The firmware advances the YTM queue itself when a track ends. Do not
+  // schedule a second auto-next here: during rapid switching a transient
+  // !playing poll would skip a track or send duplicate play commands.
+  if (s.playing && !s.ytm) {
+    state.ytm.activeId = '';
+    ytmCancelQueue();
+    document.querySelectorAll('.ytm-item.active').forEach(el => el.classList.remove('active'));
+  }
 }
 async function ytmQueueAdvance() {
   const q = state.ytm.queue;

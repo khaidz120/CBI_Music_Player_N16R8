@@ -38,7 +38,7 @@ constexpr uint16_t screenW = 170, screenH = 320;
 constexpr uint8_t maxTracks = 200;
 constexpr uint16_t maxLyrics = 200;
 constexpr uint8_t maxSafeVolume = 14; // PCM5102A can output up to 2.1 Vrms; cap software volume
-constexpr char firmwareVersion[] = "1.4.4";
+constexpr char firmwareVersion[] = "1.5.0";
 constexpr char defaultYtmServerUrl[] = "http://192.168.0.5:8765";
 constexpr char apSsid[] = "music DIY by khaidz";
 constexpr char apPassword[] = "music1234";
@@ -118,6 +118,8 @@ QueueHandle_t ytmCoverResultQueue = nullptr;
 String ytmCoverJpeg;
 uint32_t ytmCoverTokenSeq = 0;
 std::atomic<uint32_t> ytmCoverLatestToken{0};
+std::atomic<uint32_t> lyricLatestToken{0};
+uint32_t lyricTokenSeq = 0;
 constexpr uint8_t maxWebYtmJobs = 2;
 struct WebYtmJob { bool used = false, done = false, ok = false; uint32_t id = 0, requestToken = 0, createdAt = 0, doneAt = 0; String error, activeBase, publicUrl; uint8_t trackCount = 0; YtmTrack tracks[maxYtmTracks]; };
 WebYtmJob webYtmJobs[maxWebYtmJobs];
@@ -265,6 +267,9 @@ void requestStreamLyrics(const String &title, const String &artist, const String
 int downloadToSd(const String &url, const String &path, uint32_t maxBytes, uint32_t timeoutMs = 120000);
 void clearYtmCover();
 void requestYtmCover(const String &url);
+void clearPendingPlayback();
+bool hasPendingPlayback();
+void invalidateLyricRequests();
 void ytmCancelRequest();
 void playYtmTrack(const YtmTrack &t, uint16_t globalIndex, const String &base, bool replay, uint32_t startSec = 0);
 void ytmHandleTrackEnded();
@@ -481,10 +486,15 @@ void clearYtmCover() {
     YtmCoverRequest *stale = nullptr;
     while (xQueueReceive(ytmCoverRequestQueue, &stale, 0) == pdTRUE) delete stale;
   }
+  if (ytmCoverResultQueue) {
+    YtmCoverResult *stale = nullptr;
+    while (xQueueReceive(ytmCoverResultQueue, &stale, 0) == pdTRUE) delete stale;
+  }
 }
 
 void stopTrack() {
   audio.stopSong();
+  invalidateLyricRequests();
   isPlaying = false;
   paused = false;
   radioMode = false;
@@ -2170,6 +2180,10 @@ void requestYtmCover(const String &urlIn) {
     YtmCoverRequest *stale = nullptr;
     while (xQueueReceive(ytmCoverRequestQueue, &stale, 0) == pdTRUE) delete stale;
   }
+  if (ytmCoverResultQueue) {
+    YtmCoverResult *stale = nullptr;
+    while (xQueueReceive(ytmCoverResultQueue, &stale, 0) == pdTRUE) delete stale;
+  }
   if (!url.length() || !WiFi.isConnected() || !ytmCoverRequestQueue) return;
   YtmCoverRequest *req = new YtmCoverRequest();
   if (!req) return;
@@ -2187,7 +2201,7 @@ void ytmCoverWorkerTask(void *parameter) {
       String data = ytmHttpGetString(req->url, 65536, 5000, 8000, 15000, code);
       bool isJpeg = data.length() >= 3 && (uint8_t)data[0] == 0xFF &&
                     (uint8_t)data[1] == 0xD8 && (uint8_t)data[2] == 0xFF;
-      if (isJpeg) {
+      if (isJpeg && ytmCoverLatestToken.load() == req->token) {
         YtmCoverResult *res = new YtmCoverResult();
         if (res) {
           res->token = req->token; res->ok = true; res->data = data;
@@ -2498,7 +2512,8 @@ void ytmWorkerTask(void *parameter) {
     YtmResult *res = new YtmResult();
     if (res) {
       ytmProcessApiRequest(req, res);
-      if (xQueueSend(ytmResultQueue, &res, 0) != pdTRUE) delete res;
+      if (ytmLatestToken.load() != req->token ||
+          xQueueSend(ytmResultQueue, &res, 0) != pdTRUE) delete res;
     }
     delete req;
   }
@@ -2654,6 +2669,10 @@ void ytmCancelRequest() {
     YtmRequest *stale = nullptr;
     while (xQueueReceive(ytmRequestQueue, &stale, 0) == pdTRUE) delete stale;
   }
+  if (ytmResultQueue) {
+    YtmResult *stale = nullptr;
+    while (xQueueReceive(ytmResultQueue, &stale, 0) == pdTRUE) delete stale;
+  }
 }
 
 void ytmOpenServerKeyboard() {
@@ -2769,13 +2788,15 @@ void processYtmResults() {
       }
       if (shouldAutoNext) {
         ytmAutoNextAfterLoad = false;
-        uint16_t nextIdx = (uint16_t)(ytmPlayingIndex + 1);
-        YtmTrack nextTrack;
-        if (ytmGetTrackByGlobal(nextIdx, nextTrack)) {
-          String base = ytmNormalizeUrl(ytmActiveBase.length() ? ytmActiveBase : ytmServerUrl);
-          playYtmTrack(nextTrack, nextIdx, base, false);
-        } else {
-          stopTrack();
+        if (!hasPendingPlayback()) {
+          uint16_t nextIdx = (uint16_t)(ytmPlayingIndex + 1);
+          YtmTrack nextTrack;
+          if (ytmGetTrackByGlobal(nextIdx, nextTrack)) {
+            String base = ytmNormalizeUrl(ytmActiveBase.length() ? ytmActiveBase : ytmServerUrl);
+            playYtmTrack(nextTrack, nextIdx, base, false);
+          } else {
+            stopTrack();
+          }
         }
       }
     } else {
@@ -2803,6 +2824,7 @@ void ytmPlaySelected() {
   if (!base.length()) { showUiNotice("Server not connected"); return; }
   YtmTrack t;
   if (!ytmGetTrackByGlobal(ytmTrackSelected, t)) { showUiNotice("Track not loaded"); return; }
+  clearPendingPlayback();
   playYtmTrack(t, ytmTrackSelected, base, false);
 }
 
@@ -2881,6 +2903,7 @@ void ytmHandleTrackEnded() {
 }
 
 void monitorYtmPlayback(uint32_t nowMs) {
+  if (hasPendingPlayback()) { ytmMonLastAt = nowMs; return; }
   if (!isPlaying || !radioMode || !ytMusicMode || !ytmPlayingFromList || ytmPlayingTrack.dur == 0) {
     ytmMonLastSec = 0; ytmMonLastAt = nowMs; return;
   }
@@ -2914,25 +2937,29 @@ void monitorYtmPlayback(uint32_t nowMs) {
   }
 }
 
-String lookupLyricsOnline(const String &titleIn, const String &artistIn) {
-  if (!WiFi.isConnected() || !titleIn.length()) return "";
+String lookupLyricsOnline(const String &titleIn, const String &artistIn, uint32_t token) {
+  if (!WiFi.isConnected() || !titleIn.length() || lyricLatestToken.load() != token) return "";
   String artist = artistIn, title = titleIn;
   String url = "https://lrclib.net/api/get?track_name=" + urlEncode(title);
   if (artist.length()) url += "&artist_name=" + urlEncode(artist);
   String body = secureGet(url, 32768); JsonDocument doc; String lrc;
+  if (lyricLatestToken.load() != token) return "";
   if (body.length() && !deserializeJson(doc, body) && doc.is<JsonObject>()) lrc = doc["syncedLyrics"] | "";
   if (!lrc.length()) {
+    if (lyricLatestToken.load() != token) return "";
     body = secureGet("https://lrclib.net/api/search?track_name=" + urlEncode(title) + (artist.length() ? "&artist_name=" + urlEncode(artist) : ""), 32768);
+    if (lyricLatestToken.load() != token) return "";
     JsonDocument search;
     if (body.length() && !deserializeJson(search, body) && search.is<JsonArray>()) {
       for (JsonObject item : search.as<JsonArray>()) { lrc = item["syncedLyrics"] | ""; if (lrc.length()) break; }
+      if (lyricLatestToken.load() != token) return "";
     }
   }
   return lrc;
 }
 
-struct LyricRequest { bool stream = false; String track, title, artist, lyricUrl; };
-struct LyricResult { bool ok = false; bool stream = false; String track, title, artist, lrc; };
+struct LyricRequest { uint32_t token = 0; bool stream = false; String track, title, artist, lyricUrl; };
+struct LyricResult { uint32_t token = 0; bool ok = false; bool stream = false; String track, title, artist, lrc; };
 QueueHandle_t lyricRequestQueue = nullptr;
 QueueHandle_t lyricResultQueue = nullptr;
 struct PendingLyricWrite { String track; String content; bool found = false; };
@@ -2940,19 +2967,37 @@ constexpr uint8_t maxPendingLyricWrites = 6;
 PendingLyricWrite pendingLyricWrites[maxPendingLyricWrites];
 uint8_t pendingLyricWriteCount = 0;
 
+void invalidateLyricRequests() {
+  ++lyricTokenSeq;
+  lyricLatestToken.store(lyricTokenSeq);
+  if (lyricRequestQueue) {
+    LyricRequest *stale = nullptr;
+    while (xQueueReceive(lyricRequestQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+  if (lyricResultQueue) {
+    LyricResult *stale = nullptr;
+    while (xQueueReceive(lyricResultQueue, &stale, 0) == pdTRUE) delete stale;
+  }
+}
+
 void lyricWorkerTask(void *parameter) {
   (void)parameter;
   for (;;) {
     LyricRequest *req = nullptr;
     if (xQueueReceive(lyricRequestQueue, &req, portMAX_DELAY) != pdTRUE || !req) continue;
+    uint32_t token = req->token;
+    if (lyricLatestToken.load() != token) { delete req; continue; }
     String lrc;
     if (req->lyricUrl.length()) {
       int lrcCode = 0;
       lrc = ytmHttpGetString(req->lyricUrl, 65536, 5000, 8000, 20000, lrcCode);
     }
-    if (!lrc.length()) lrc = lookupLyricsOnline(req->title, req->artist);
+    if (lyricLatestToken.load() != token) { delete req; continue; }
+    if (!lrc.length()) lrc = lookupLyricsOnline(req->title, req->artist, token);
+    if (lyricLatestToken.load() != token) { delete req; continue; }
     LyricResult *res = new LyricResult();
     if (res) {
+      res->token = token;
       res->ok = lrc.length() > 0;
       res->stream = req->stream;
       res->track = req->track;
@@ -3055,8 +3100,10 @@ bool enqueueTrackLyricLookup(const String &track, const String &title, const Str
   bool cached = sdReady && (SD.exists(lrcPath) || SD.exists(lrcPath + ".miss"));
   sdUnlock();
   if (cached) return false;
+  invalidateLyricRequests();
   LyricRequest *req = new LyricRequest();
   if (!req) return false;
+  req->token = lyricLatestToken.load();
   req->stream = false; req->track = trackPath; req->title = cleanTitle; req->artist = cleanArtist;
   if (xQueueSend(lyricRequestQueue, &req, 0) != pdTRUE) { delete req; return false; }
   return true;
@@ -3081,9 +3128,12 @@ void processPendingLocalLyricLookup(uint32_t nowMs) {
 }
 
 void requestStreamLyrics(const String &title, const String &artist, const String &lyricUrl) {
-  if (!lyricsEnabled || !WiFi.isConnected() || !lyricRequestQueue || !title.length()) return;
+  if (!lyricRequestQueue) return;
+  invalidateLyricRequests();
+  if (!lyricsEnabled || !WiFi.isConnected() || !title.length()) return;
   LyricRequest *req = new LyricRequest();
   if (!req) return;
+  req->token = lyricLatestToken.load();
   req->stream = true; req->title = title; req->artist = artist;
   req->lyricUrl = lyricUrl;
   if (xQueueSend(lyricRequestQueue, &req, 0) != pdTRUE) delete req;
@@ -3093,6 +3143,7 @@ void processLyricResults() {
   if (!lyricResultQueue) return;
   LyricResult *res = nullptr;
   while (xQueueReceive(lyricResultQueue, &res, 0) == pdTRUE && res) {
+    if (res->token != lyricLatestToken.load()) { delete res; continue; }
     if (res->stream) {
       if (radioMode && lyricsEnabled && nowTitle == res->title && nowArtist == res->artist && res->ok) {
         currentLrcRaw = res->lrc;
@@ -4949,10 +5000,13 @@ QueueHandle_t webJobQueue = nullptr;
 bool networkWorkerReady = false;
 
 struct PendingRadioPlay {
-  String url, name, artistOverride, lyricTitle, lyricArtist;
+  String url, name, saveUrl, artistOverride, lyricTitle, lyricArtist, lyricUrl, coverUrl;
   bool requestLyrics = false;
+  bool ytm = false;
 };
 QueueHandle_t playbackQueue = nullptr;
+constexpr uint32_t playbackSettleMs = 220;
+std::atomic<uint32_t> playbackQueuedAt{0};
 
 void lockWebJobs() { if (webJobMutex) xSemaphoreTake(webJobMutex, portMAX_DELAY); }
 void unlockWebJobs() { if (webJobMutex) xSemaphoreGive(webJobMutex); }
@@ -5009,32 +5063,65 @@ bool getWebJob(int id, WebJobSnapshot &out) {
   return true;
 }
 
+void clearPendingPlayback() {
+  if (!playbackQueue) return;
+  PendingRadioPlay *stale = nullptr;
+  while (xQueueReceive(playbackQueue, &stale, 0) == pdTRUE) delete stale;
+}
+
+bool hasPendingPlayback() {
+  return playbackQueue && uxQueueMessagesWaiting(playbackQueue) > 0;
+}
+
 bool queuePendingRadioPlay(const String &url, const String &name, const String &artistOverride,
-                           const String &lyricTitle, const String &lyricArtist, bool requestLyrics) {
-  if (!playbackQueue) return false;
+                           const String &lyricTitle, const String &lyricArtist, bool requestLyrics,
+                           const String &saveUrl = "", const String &lyricUrl = "",
+                           const String &coverUrl = "", bool ytm = false) {
+  if (!playbackQueue || !url.length()) return false;
   PendingRadioPlay *cmd = new PendingRadioPlay();
   if (!cmd) return false;
-  cmd->url = url; cmd->name = name; cmd->artistOverride = artistOverride;
+  cmd->url = url; cmd->name = name; cmd->saveUrl = saveUrl;
+  cmd->artistOverride = artistOverride;
   cmd->lyricTitle = lyricTitle; cmd->lyricArtist = lyricArtist;
-  cmd->requestLyrics = requestLyrics;
+  cmd->lyricUrl = lyricUrl; cmd->coverUrl = coverUrl;
+  cmd->requestLyrics = requestLyrics; cmd->ytm = ytm;
+  // Latest request wins: rapid track switching must not build a backlog of
+  // stale playRadio()/stopSong()/connecttohost() calls in the main loop.
+  clearPendingPlayback();
   if (xQueueSend(playbackQueue, &cmd, 0) != pdTRUE) { delete cmd; return false; }
+  playbackQueuedAt.store(millis());
   return true;
 }
 
 void processPendingPlayback() {
   if (!playbackQueue) return;
-  PendingRadioPlay *cmd = nullptr;
-  while (xQueueReceive(playbackQueue, &cmd, 0) == pdTRUE && cmd) {
-    if (WiFi.isConnected() && cmd->url.length()) {
-      playRadio(cmd->url, cmd->name);
-      if (isPlaying) {
-        if (cmd->artistOverride.length()) nowArtist = cmd->artistOverride;
-        if (cmd->requestLyrics && lyricsEnabled) requestStreamLyrics(cmd->lyricTitle, cmd->lyricArtist);
-        dirty = true;
-      }
-    }
-    delete cmd;
+  // Wait briefly after the newest command so a burst of clicks/taps collapses
+  // into one playRadio() call instead of a chain of blocking stop/connect calls.
+  if ((uint32_t)(millis() - playbackQueuedAt.load()) < playbackSettleMs) return;
+  PendingRadioPlay *latest = nullptr;
+  PendingRadioPlay *item = nullptr;
+  while (xQueueReceive(playbackQueue, &item, 0) == pdTRUE && item) {
+    delete latest;
+    latest = item;
   }
+  if (!latest) return;
+  if (WiFi.isConnected() && latest->url.length()) {
+    String name = latest->name;
+    playRadio(latest->url, name, latest->saveUrl);
+    if (isPlaying) {
+      if (latest->artistOverride.length()) nowArtist = latest->artistOverride;
+      if (latest->lyricUrl.length()) currentLyricUrl = latest->lyricUrl;
+      if (latest->ytm) ytMusicMode = true;
+      requestYtmCover(latest->coverUrl);
+      if (latest->requestLyrics && lyricsEnabled) {
+        String lyricTitle = latest->lyricTitle.length() ? latest->lyricTitle : nowTitle;
+        String lyricArtist = latest->lyricArtist.length() ? latest->lyricArtist : nowArtist;
+        requestStreamLyrics(lyricTitle, lyricArtist, latest->lyricUrl);
+      }
+      dirty = true;
+    }
+  }
+  delete latest;
 }
 
 void executeWebJob(uint8_t slot) {
@@ -5398,6 +5485,10 @@ void startWifiPortal() {
     state["brightness"] = screenBrightness;
     state["trackCount"] = trackCount; state["trackIndex"] = currentTrackIndex; state["libraryVersion"] = libraryVersion; state["coverVersion"] = coverVersion.load();
     state["trackPath"] = currentTrackPath; state["sourceUrl"] = currentSourceUrl;
+    state["heapFree"] = ESP.getFreeHeap(); state["heapTotal"] = ESP.getHeapSize();
+    state["heapMinFree"] = ESP.getMinFreeHeap(); state["heapMaxAlloc"] = ESP.getMaxAllocHeap();
+    state["psramFree"] = ESP.getFreePsram(); state["psramTotal"] = ESP.getPsramSize();
+    state["psramMinFree"] = ESP.getMinFreePsram();
     state["ytmServer"] = ytmServerUrl;
     state["ytmActive"] = ytmActiveBase;
     state["ytmPublic"] = ytmPublicUrl;
@@ -5511,7 +5602,7 @@ void startWifiPortal() {
       if (!sdReady || index < 0 || index >= trackCount) { sendJsonError(400, "invalid_track", "Bài hát không hợp lệ."); return; }
       playTrack(index);
     } else if (action == "toggle") togglePause();
-    else if (action == "stop") stopTrack();
+    else if (action == "stop") { clearPendingPlayback(); stopTrack(); }
     else if (action == "next" || action == "previous") {
       if (downloadBusy) { sendJsonError(409, "busy", "Đang tải xuống, thử lại sau."); return; }
       if (radioMode) { sendJsonError(409, "not_available", "Không dùng được khi phát radio."); return; }
@@ -5618,13 +5709,14 @@ void startWifiPortal() {
       if (!(saveUrl.startsWith("http://") || saveUrl.startsWith("https://"))) saveUrl = "";
       if (!(lyricUrl.startsWith("http://") || lyricUrl.startsWith("https://"))) lyricUrl = "";
       if (!(coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) || coverUrl.length() > 256) coverUrl = "";
-      playRadio(url, name.length() ? name : String("YouTube Music"), saveUrl);
-      if (!isPlaying) { sendJsonError(502, "stream_failed", "Không phát được URL stream."); return; }
-      currentLyricUrl = lyricUrl;
-      if (artist.length()) nowArtist = artist;
-      ytMusicMode = true;
-      requestYtmCover(coverUrl);
-      if (lyricsEnabled) requestStreamLyrics(nowTitle, nowArtist, lyricUrl);
+      String displayName = name.length() ? name : String("YouTube Music");
+      // Queue the latest track and answer immediately. Running playRadio()
+      // inline made rapid track changes pile up blocking connect/readHeader
+      // calls that starved /api/state and looked like a lost connection.
+      if (!queuePendingRadioPlay(url, displayName, artist, displayName, artist,
+                                 lyricsEnabled, saveUrl, lyricUrl, coverUrl, true)) {
+        sendJsonError(503, "playback_busy", "Hàng đợi phát đang bận, thử lại."); return;
+      }
       dirty = true;
     }
     // ---- iPhone companion controls ----
@@ -6480,6 +6572,7 @@ void playTrack(uint8_t index) {
   if (downloadBusy) { showUiNotice("Download in progress"); return; }
   if (!sdReady || trackCount == 0) return;
   bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
+  clearPendingPlayback();
   stopTrack();
   watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
   selected = index % trackCount;
@@ -6532,6 +6625,7 @@ bool playSdFile(const String &pathIn) {
     if (sdPath(tracks[i]) == trackPath) { foundIndex = i; break; }
   }
   bool keepLyrics = showLyrics && nowPlayingView && lyricsEnabled;
+  clearPendingPlayback();
   stopTrack();
   watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
   lastScreenInput = lastLyricInput = millis();
@@ -6576,6 +6670,7 @@ bool playSdFile(const String &pathIn) {
 
 void playRadio(const String &url, const String &name, const String &saveUrl) {
   if (!WiFi.isConnected()) return;
+  clearPendingPlayback();
   stopTrack();
   ytMusicMode = false;
   watchfaceView = homeView = quickShadeView = notificationsView = settingsView = radioMenuView = false;
@@ -7832,12 +7927,12 @@ void handleKey(Key k) {
   }
   if (k == MENU) {
     if (nowPlayingView) {
-      if (radioMode) { stopTrack(); showWatchface(); dirty = true; return; }
+      if (radioMode) { clearPendingPlayback(); stopTrack(); showWatchface(); dirty = true; return; }
       showWatchface(); dirty = true; return;
     }
     if (!homeView && !settingsView && !radioMenuView && !watchfaceView && !quickShadeView && !notificationsView && !ytmView) {
       // Library: stop active playback and stay, or return Home with a notice.
-      if (isPlaying) { stopTrack(); showUiNotice("Đã dừng phát"); }
+      if (isPlaying) { clearPendingPlayback(); stopTrack(); showUiNotice("Đã dừng phát"); }
       else { showHome(); showUiNotice("Home"); }
       dirty = true; return;
     }
@@ -8110,6 +8205,8 @@ void loop() {
   if (ended) {
     if (findAlarmActive && findBeepStarted) {
       // Short Find ESP32 beep finished; updateFindAlarm() repeats it.
+    } else if (hasPendingPlayback()) {
+      // A newer track is queued; processPendingPlayback() will start it.
     } else if (ytMusicMode && radioMode && ytmPlayingFromList) {
       ytmHandleTrackEnded();
     } else if (!radioMode && trackCount > 1) {
